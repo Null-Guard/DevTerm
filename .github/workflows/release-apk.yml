@@ -1,0 +1,294 @@
+name: Build Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "How to bump the release version"
+        required: true
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Custom semver (X.Y.Z) — only used when bump is 'custom'"
+        required: false
+        type: string
+        default: ""
+      release_notes:
+        description: "Optional extra notes to include in the GitHub Release"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark this release as a pre-release"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release APK
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next unique release version
+        id: version
+        env:
+          BUMP_TYPE: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          set -euo pipefail
+
+          git fetch --tags --force
+
+          # Collect all existing git tags and GitHub release tags so we never collide
+          EXISTING_TAGS="$(
+            {
+              git tag -l
+              gh release list --limit 1000 --json tagName --jq '.[].tagName' 2>/dev/null || true
+            } | sed '/^$/d' | sort -u
+          )"
+
+          tag_exists() {
+            echo "$EXISTING_TAGS" | grep -Fxq "$1"
+          }
+
+          LATEST_SEMVER="$(
+            echo "$EXISTING_TAGS" \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sed 's/^v//' \
+              | sort -V \
+              | tail -n 1 || true
+          )"
+
+          if [[ "$BUMP_TYPE" == "custom" ]]; then
+            CLEAN_VER="${CUSTOM_VERSION#v}"
+            CLEAN_VER="$(echo "$CLEAN_VER" | tr -d '[:space:]')"
+            if [[ ! "$CLEAN_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid custom_version '$CUSTOM_VERSION'. Expected format: X.Y.Z (e.g. 1.2.0)."
+              exit 1
+            fi
+            if tag_exists "v${CLEAN_VER}"; then
+              echo "::error::Release tag v${CLEAN_VER} already exists. Choose a new unique version."
+              exit 1
+            fi
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN_VER"
+          else
+            if [[ -z "$LATEST_SEMVER" ]]; then
+              case "$BUMP_TYPE" in
+                major) MAJOR=2; MINOR=0; PATCH=0 ;;
+                minor) MAJOR=1; MINOR=1; PATCH=0 ;;
+                *)     MAJOR=1; MINOR=0; PATCH=1 ;;
+              esac
+            else
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_SEMVER"
+              MAJOR=$((10#$MAJOR))
+              MINOR=$((10#$MINOR))
+              PATCH=$((10#$PATCH))
+              case "$BUMP_TYPE" in
+                major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+                minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+                *)     PATCH=$((PATCH + 1)) ;;
+              esac
+            fi
+
+            # Guarantee uniqueness even if a non-sequential tag exists
+            while tag_exists "v${MAJOR}.${MINOR}.${PATCH}"; do
+              PATCH=$((PATCH + 1))
+            done
+          fi
+
+          VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
+          TAG="v${VERSION_NAME}"
+          VERSION_CODE=$(( (10#$MAJOR * 10000) + (10#$MINOR * 100) + 10#$PATCH ))
+
+          echo "Previous latest tag: ${LATEST_SEMVER:-none}"
+          echo "New release tag:     $TAG"
+          echo "Android versionName: $VERSION_NAME"
+          echo "Android versionCode: $VERSION_CODE"
+
+          {
+            echo "tag=$TAG"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components (best effort)
+        run: |
+          set +e
+          yes | sdkmanager --licenses >/dev/null 2>&1
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" >/dev/null 2>&1 || true
+          exit 0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$STORE_PASSWORD" && -n "$KEY_PASSWORD" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/upload-key.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+            if [[ ! -s "$KEYSTORE_FILE" ]]; then
+              echo "::error::Decoded ANDROID_KEYSTORE_BASE64 is empty."
+              exit 1
+            fi
+            {
+              echo "KEYSTORE_PATH=$KEYSTORE_FILE"
+              echo "SIGNING_MODE=configured"
+            } >> "$GITHUB_ENV"
+            echo "mode=configured" >> "$GITHUB_OUTPUT"
+            echo "Using repository signing keystore secret (alias: upload)."
+          else
+            TEMP_PASS="$(openssl rand -base64 24 | tr -d '=+/\n' | cut -c1-20)"
+            echo "::add-mask::$TEMP_PASS"
+            KEYSTORE_FILE="${RUNNER_TEMP}/temp-upload-key.jks"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -storepass "$TEMP_PASS" \
+              -keypass "$TEMP_PASS" \
+              -dname "CN=DebTerm Release, OU=CI, O=DebTerm, C=US" \
+              >/dev/null 2>&1
+            {
+              echo "KEYSTORE_PATH=$KEYSTORE_FILE"
+              echo "STORE_PASSWORD=$TEMP_PASS"
+              echo "KEY_PASSWORD=$TEMP_PASS"
+              echo "SIGNING_MODE=temporary"
+            } >> "$GITHUB_ENV"
+            echo "mode=temporary" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets (ANDROID_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not set. Using a temporary keystore with alias 'upload'. Add those secrets for seamless in-place APK upgrades across releases."
+          fi
+
+      - name: Build release APK
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD || env.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || env.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "$APK_SRC" ]]; then
+            echo "::error::Expected APK not found at $APK_SRC"
+            exit 1
+          fi
+
+          mkdir -p dist
+          APK_NAME="DebTerm-${{ steps.version.outputs.tag }}-release.apk"
+          cp "$APK_SRC" "dist/$APK_NAME"
+          (cd dist && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")" >> "$GITHUB_OUTPUT"
+        id: build
+
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.apk_name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create unique tag and GitHub Release
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APK_NAME: ${{ steps.build.outputs.apk_name }}
+          APK_SHA256: ${{ steps.build.outputs.sha256 }}
+          USER_NOTES: ${{ inputs.release_notes }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "$TAG" -m "Release $TAG (versionCode $VERSION_CODE)"
+          git push origin "$TAG"
+
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          {
+            echo "## DebTerm $TAG"
+            echo ""
+            echo "- **Version:** \`$VERSION_NAME\` (code \`$VERSION_CODE\`)"
+            echo "- **APK:** \`$APK_NAME\`"
+            echo "- **SHA-256:** \`$APK_SHA256\`"
+            if [[ "$SIGNING_MODE" == "temporary" ]]; then
+              echo ""
+              echo "> **Signing note:** Built with a temporary CI keystore. Configure \`ANDROID_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` (key alias \`upload\`) in repository Secrets so future releases can update in place without reinstalling."
+            fi
+            if [[ -n "$USER_NOTES" ]]; then
+              echo ""
+              echo "### Notes"
+              echo "$USER_NOTES"
+            fi
+          } > "$NOTES_FILE"
+
+          GH_ARGS=(
+            "$TAG"
+            "dist/$APK_NAME"
+            "dist/${APK_NAME}.sha256"
+            --title "DebTerm $TAG"
+            --notes-file "$NOTES_FILE"
+            --generate-notes
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            GH_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${GH_ARGS[@]}"
+
+          {
+            echo "### Release Published: \`$TAG\`"
+            echo "- **versionName:** \`$VERSION_NAME\`"
+            echo "- **versionCode:** \`$VERSION_CODE\`"
+            echo "- **APK:** \`$APK_NAME\`"
+            echo "- **SHA-256:** \`$APK_SHA256\`"
+            echo "- **Signing:** \`$SIGNING_MODE\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/upload-key.jks" "${RUNNER_TEMP}/temp-upload-key.jks"
