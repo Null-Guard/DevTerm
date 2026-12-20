@@ -33,6 +33,11 @@ data class UpgradablePackage(
     val candidate: DebianPackageInfo
 )
 
+data class AptIndexStats(
+    val indexedPackageCount: Int,
+    val repoFileCount: Int
+)
+
 /**
  * Real HTTP APT mirror & dpkg status client.
  * Reads the real /etc/apt/sources.list and /var/lib/dpkg/status extracted from
@@ -52,7 +57,7 @@ class DebianAptClient(
     private val aptListsDir: File
         get() = File(workspace.workspaceRoot, "var/lib/apt/lists").apply { mkdirs() }
 
-    private val aptCacheDir: File
+    val aptCacheDir: File
         get() = File(workspace.workspaceRoot, "var/cache/apt/archives").apply { mkdirs() }
 
     private val dpkgStatusFile: File
@@ -84,6 +89,18 @@ class DebianAptClient(
                 label = "deb.debian.org/debian $suite/main $arch Packages",
                 url = "https://deb.debian.org/debian/dists/$suite/main/binary-$arch/Packages.gz",
                 cacheName = "deb.debian.org_debian_dists_${suite}_main_binary-${arch}_Packages",
+                isGzipped = true
+            ),
+            MirrorTarget(
+                label = "deb.debian.org/debian $suite-updates/main $arch Packages",
+                url = "https://deb.debian.org/debian/dists/$suite-updates/main/binary-$arch/Packages.gz",
+                cacheName = "deb.debian.org_debian_dists_${suite}-updates_main_binary-${arch}_Packages",
+                isGzipped = true
+            ),
+            MirrorTarget(
+                label = "security.debian.org/debian-security $suite-security/main $arch Packages",
+                url = "https://security.debian.org/debian-security/dists/$suite-security/main/binary-$arch/Packages.gz",
+                cacheName = "security.debian.org_debian-security_dists_${suite}-security_main_binary-${arch}_Packages",
                 isGzipped = true
             )
         )
@@ -125,7 +142,7 @@ class DebianAptClient(
                                     coroutineContext.ensureActive()
                                 }
                             }
-                            // decompressConcatenated = true ensures multi-member Debian Packages.gz streams are never truncated
+                            // decompressConcatenated = true handles multi-member Debian Packages.gz streams
                             GzipCompressorInputStream(BufferedInputStream(gzTmp.inputStream(), IO_BUF_SIZE), true).use { gzIn ->
                                 FileOutputStream(tmpFile).use { out ->
                                     unpackedBytes = copyStreamCancellable(gzIn, out) {
@@ -136,11 +153,7 @@ class DebianAptClient(
                             if (unpackedBytes <= 0L) {
                                 throw IllegalStateException("Decompressed Packages index is empty")
                             }
-                            if (outFile.exists()) outFile.delete()
-                            if (!tmpFile.renameTo(outFile)) {
-                                tmpFile.copyTo(outFile, overwrite = true)
-                                tmpFile.delete()
-                            }
+                            replaceFile(tmpFile, outFile)
                         } finally {
                             gzTmp.delete()
                             tmpFile.delete()
@@ -154,11 +167,7 @@ class DebianAptClient(
                                     coroutineContext.ensureActive()
                                 }
                             }.also {
-                                if (outFile.exists()) outFile.delete()
-                                if (!tmpFile.renameTo(outFile)) {
-                                    tmpFile.copyTo(outFile, overwrite = true)
-                                    tmpFile.delete()
-                                }
+                                replaceFile(tmpFile, outFile)
                             }
                         } finally {
                             tmpFile.delete()
@@ -179,10 +188,17 @@ class DebianAptClient(
         val rate = totalBytes / elapsedSec
         onLine("Fetched ${formatBytes(totalBytes)} in ${String.format(Locale.US, "%.1fs", elapsedSec)} (${formatBytes(rate.toLong())}/s)")
 
-        val pkgCount = countCachedPackages()
+        val stats = computeIndexStats()
         val installedCount = listInstalledPackages().size
-        onLine("Reading package lists... \u001B[32mDone\u001B[0m ($pkgCount available · $installedCount installed)")
+        onLine(
+            "Reading package lists... \u001B[32mDone\u001B[0m " +
+                "(${formatCount(stats.indexedPackageCount)} packages across ${stats.repoFileCount} indexes · $installedCount installed)"
+        )
         if (failures > 0) 100 else 0
+    }
+
+    suspend fun getIndexStats(): AptIndexStats = withContext(Dispatchers.IO) {
+        computeIndexStats()
     }
 
     suspend fun listInstalledPackages(filter: String? = null): List<DebianPackageInfo> = withContext(Dispatchers.IO) {
@@ -194,139 +210,168 @@ class DebianAptClient(
     }
 
     suspend fun searchCachedPackages(query: String, limit: Int = 30): Result<List<DebianPackageInfo>> = withContext(Dispatchers.IO) {
-        val indexFile = findPrimaryPackagesFile()
-            ?: return@withContext Result.failure(IllegalStateException("Package index not downloaded yet. Run 'apt update' first."))
+        val indexFiles = findAllPackageIndexFiles()
+        if (indexFiles.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("Package index not downloaded yet. Run 'apt update' first."))
+        }
         val q = query.lowercase().trim()
-        val nameMatches = mutableListOf<DebianPackageInfo>()
-        val descMatches = mutableListOf<DebianPackageInfo>()
+        val bestByName = LinkedHashMap<String, DebianPackageInfo>()
 
-        fun processStanza(raw: String) {
-            val info = parseSingleStanza(raw, DEBIAN_MIRROR) ?: return
+        fun considerStanza(raw: String, mirrorBase: String) {
+            val info = parseSingleStanza(raw, mirrorBase) ?: return
             val lowerName = info.name.lowercase()
-            when {
-                lowerName.contains(q) -> if (nameMatches.size < limit) nameMatches.add(info)
-                info.description.lowercase().contains(q) -> if (descMatches.size < limit) descMatches.add(info)
+            if (!lowerName.contains(q) && !info.description.lowercase().contains(q)) return
+            val prev = bestByName[lowerName]
+            if (prev == null || compareDebianVersions(info.version, prev.version) > 0) {
+                bestByName[lowerName] = info
             }
         }
 
-        BufferedReader(FileReader(indexFile), IO_BUF_SIZE).use { reader ->
-            val current = StringBuilder()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                coroutineContext.ensureActive()
-                if (line.isNullOrEmpty()) {
-                    if (current.isNotEmpty()) {
-                        processStanza(current.toString())
-                        current.clear()
+        for (index in indexFiles) {
+            BufferedReader(FileReader(index.file), IO_BUF_SIZE).use { reader ->
+                val current = StringBuilder()
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    coroutineContext.ensureActive()
+                    if (line.isNullOrEmpty()) {
+                        if (current.isNotEmpty()) {
+                            considerStanza(current.toString(), index.mirrorBase)
+                            current.clear()
+                        }
+                    } else {
+                        current.append(line).append('\n')
                     }
-                } else {
-                    current.append(line).append('\n')
+                }
+                if (current.isNotEmpty()) {
+                    considerStanza(current.toString(), index.mirrorBase)
                 }
             }
-            if (current.isNotEmpty()) {
-                processStanza(current.toString())
-            }
         }
 
-        val sortedNameMatches = nameMatches.sortedWith(
+        val sorted = bestByName.values.sortedWith(
             compareBy<DebianPackageInfo> { !it.name.equals(q, ignoreCase = true) }
                 .thenBy { !it.name.lowercase().startsWith(q) }
+                .thenBy { !it.name.lowercase().contains(q) }
                 .thenBy { it.name }
         )
-        Result.success((sortedNameMatches + descMatches).take(limit))
+        Result.success(sorted.take(limit))
     }
 
     suspend fun findPackage(name: String): Result<DebianPackageInfo?> = withContext(Dispatchers.IO) {
         val target = name.trim().lowercase()
         val installed = listInstalledPackages().firstOrNull { it.name.lowercase() == target }
-        val indexFile = findPrimaryPackagesFile()
-        if (indexFile == null) {
+        val indexFiles = findAllPackageIndexFiles()
+        if (indexFiles.isEmpty()) {
             return@withContext if (installed != null) Result.success(installed)
-            else Result.failure(IllegalStateException("Package index missing. Run 'apt update' first."))
+            else Result.failure(IllegalStateException("Package index missing (0 indexed packages). Run 'apt update' first."))
         }
 
-        BufferedReader(FileReader(indexFile), IO_BUF_SIZE).use { reader ->
-            val current = StringBuilder()
-            var isMatch = false
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                coroutineContext.ensureActive()
-                val l = line!!
-                if (l.isEmpty()) {
+        var bestMatch: DebianPackageInfo? = null
+        for (index in indexFiles) {
+            BufferedReader(FileReader(index.file), IO_BUF_SIZE).use { reader ->
+                val current = StringBuilder()
+                var isMatch = false
+                var line: String?
+
+                fun flush() {
                     if (isMatch && current.isNotEmpty()) {
-                        return@withContext Result.success(parseSingleStanza(current.toString(), DEBIAN_MIRROR))
+                        val candidate = parseSingleStanza(current.toString(), index.mirrorBase)
+                        if (candidate != null && (bestMatch == null || compareDebianVersions(candidate.version, bestMatch!!.version) > 0)) {
+                            bestMatch = candidate
+                        }
                     }
                     current.clear()
                     isMatch = false
-                } else {
-                    if (l.startsWith("Package:", ignoreCase = true)) {
-                        val pkgName = l.substringAfter(':').trim().lowercase()
-                        if (pkgName == target) isMatch = true
-                    }
-                    current.append(l).append('\n')
                 }
-            }
-            if (isMatch && current.isNotEmpty()) {
-                return@withContext Result.success(parseSingleStanza(current.toString(), DEBIAN_MIRROR))
-            }
-        }
 
-        Result.success(installed)
-    }
-
-    suspend fun findUpgradablePackages(): Result<List<UpgradablePackage>> = withContext(Dispatchers.IO) {
-        val indexFile = findPrimaryPackagesFile()
-            ?: return@withContext Result.failure(IllegalStateException("Package index missing. Run 'apt update' first."))
-        val installedMap = listInstalledPackages().associateBy { it.name.lowercase() }
-        if (installedMap.isEmpty()) return@withContext Result.success(emptyList())
-
-        val upgradable = mutableListOf<UpgradablePackage>()
-        BufferedReader(FileReader(indexFile), IO_BUF_SIZE).use { reader ->
-            val current = StringBuilder()
-            var matchedName: String? = null
-            var line: String?
-
-            fun flush() {
-                val key = matchedName
-                if (key != null && current.isNotEmpty()) {
-                    val candidate = parseSingleStanza(current.toString(), DEBIAN_MIRROR)
-                    val installed = installedMap[key]
-                    if (candidate != null && installed != null &&
-                        compareDebianVersions(candidate.version, installed.version) > 0
-                    ) {
-                        upgradable.add(UpgradablePackage(installed, candidate))
-                    }
-                }
-                current.clear()
-                matchedName = null
-            }
-
-            while (reader.readLine().also { line = it } != null) {
-                coroutineContext.ensureActive()
-                val l = line!!
-                if (l.isEmpty()) {
-                    flush()
-                } else {
-                    if (l.startsWith("Package:", ignoreCase = true)) {
-                        val pkgName = l.substringAfter(':').trim().lowercase()
-                        if (pkgName in installedMap) matchedName = pkgName
-                    }
-                    if (matchedName != null) {
+                while (reader.readLine().also { line = it } != null) {
+                    coroutineContext.ensureActive()
+                    val l = line!!
+                    if (l.isEmpty()) {
+                        flush()
+                    } else {
+                        if (l.startsWith("Package:", ignoreCase = true)) {
+                            val pkgName = l.substringAfter(':').trim().lowercase()
+                            if (pkgName == target) isMatch = true
+                        }
                         current.append(l).append('\n')
                     }
                 }
+                flush()
             }
-            flush()
         }
 
-        Result.success(upgradable.sortedBy { it.installed.name })
+        Result.success(bestMatch ?: installed)
+    }
+
+    suspend fun findUpgradablePackages(): Result<List<UpgradablePackage>> = withContext(Dispatchers.IO) {
+        val indexFiles = findAllPackageIndexFiles()
+        if (indexFiles.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("Package index missing. Run 'apt update' first."))
+        }
+        val installedMap = listInstalledPackages().associateBy { it.name.lowercase() }
+        if (installedMap.isEmpty()) return@withContext Result.success(emptyList())
+
+        val bestCandidateMap = HashMap<String, DebianPackageInfo>()
+        for (index in indexFiles) {
+            BufferedReader(FileReader(index.file), IO_BUF_SIZE).use { reader ->
+                val current = StringBuilder()
+                var matchedName: String? = null
+                var line: String?
+
+                fun flush() {
+                    val key = matchedName
+                    if (key != null && current.isNotEmpty()) {
+                        val candidate = parseSingleStanza(current.toString(), index.mirrorBase)
+                        if (candidate != null) {
+                            val prev = bestCandidateMap[key]
+                            if (prev == null || compareDebianVersions(candidate.version, prev.version) > 0) {
+                                bestCandidateMap[key] = candidate
+                            }
+                        }
+                    }
+                    current.clear()
+                    matchedName = null
+                }
+
+                while (reader.readLine().also { line = it } != null) {
+                    coroutineContext.ensureActive()
+                    val l = line!!
+                    if (l.isEmpty()) {
+                        flush()
+                    } else {
+                        if (l.startsWith("Package:", ignoreCase = true)) {
+                            val pkgName = l.substringAfter(':').trim().lowercase()
+                            if (pkgName in installedMap) matchedName = pkgName
+                        }
+                        if (matchedName != null) {
+                            current.append(l).append('\n')
+                        }
+                    }
+                }
+                flush()
+            }
+        }
+
+        val upgradable = bestCandidateMap.mapNotNull { (key, candidate) ->
+            val installed = installedMap[key] ?: return@mapNotNull null
+            if (compareDebianVersions(candidate.version, installed.version) > 0) {
+                UpgradablePackage(installed, candidate)
+            } else {
+                null
+            }
+        }.sortedBy { it.installed.name }
+
+        Result.success(upgradable)
     }
 
     suspend fun fetchDebPackage(pkg: DebianPackageInfo, onLine: suspend (String) -> Unit): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             require(pkg.filename.isNotBlank()) { "No downloadable .deb Filename listed for ${pkg.name}." }
-            val url = "${pkg.mirrorBase.trimEnd('/')}/${pkg.filename.trimStart('/')}"
-            val outFile = File(aptCacheDir, pkg.filename.substringAfterLast('/'))
+            val cleanFilename = pkg.filename.trimStart('/')
+            val effectiveMirror = resolveMirrorBaseForFilename(cleanFilename, pkg.mirrorBase)
+            val url = "${effectiveMirror.trimEnd('/')}/$cleanFilename"
+            val outFile = File(aptCacheDir, cleanFilename.substringAfterLast('/'))
             val tmpFile = File(aptCacheDir, "${outFile.name}.part")
             onLine("\u001B[36mGet:\u001B[0m $url")
             val req = Request.Builder()
@@ -336,18 +381,17 @@ class DebianAptClient(
                 .build()
             try {
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code} downloading ${pkg.name}")
-                    val body = resp.body ?: throw IllegalStateException("Empty body")
+                    if (!resp.isSuccessful) {
+                        val hint = if (resp.code == 404) " — package version may be superseded; run 'apt update' to refresh" else ""
+                        throw IllegalStateException("HTTP ${resp.code} ${resp.message} fetching ${pkg.name}$hint\n  URL: $url")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Empty body from $url")
                     val bytes = FileOutputStream(tmpFile).use { out ->
                         copyStreamCancellable(body.byteStream(), out) {
                             coroutineContext.ensureActive()
                         }
                     }
-                    if (outFile.exists()) outFile.delete()
-                    if (!tmpFile.renameTo(outFile)) {
-                        tmpFile.copyTo(outFile, overwrite = true)
-                        tmpFile.delete()
-                    }
+                    replaceFile(tmpFile, outFile)
                     onLine("Saved ${outFile.name} (${formatBytes(bytes)})")
                 }
             } finally {
@@ -365,8 +409,15 @@ class DebianAptClient(
         }
     }
 
+    fun findCachedDeb(packageName: String): File? {
+        val prefix = "${packageName.trim().lowercase()}_"
+        return aptCacheDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".deb") && it.name.lowercase().startsWith(prefix) }
+            ?.maxByOrNull { it.lastModified() }
+    }
+
     suspend fun countAvailablePackages(): Int = withContext(Dispatchers.IO) {
-        countCachedPackages()
+        computeIndexStats().indexedPackageCount
     }
 
     fun detectReleaseSuite(): String {
@@ -385,19 +436,48 @@ class DebianAptClient(
         return "bookworm"
     }
 
-    private fun findPrimaryPackagesFile(): File? =
-        aptListsDir.listFiles()?.firstOrNull { it.name.endsWith("_main_binary-arm64_Packages") && it.length() > 0L }
+    private fun findAllPackageIndexFiles(): List<PackageIndexFile> =
+        aptListsDir.listFiles()
+            .orEmpty()
+            .filter { it.isFile && it.name.endsWith("_Packages") && it.length() > 0L }
+            .sortedBy { file ->
+                // Scan main first, then updates, then security (all are merged keeping highest version)
+                when {
+                    file.name.contains("security.debian.org") -> 2
+                    file.name.contains("-updates_") -> 1
+                    else -> 0
+                }
+            }
+            .map { file ->
+                PackageIndexFile(file = file, mirrorBase = mirrorBaseForIndexName(file.name))
+            }
 
-    private fun countCachedPackages(): Int {
-        val file = findPrimaryPackagesFile() ?: return 0
-        var count = 0
-        BufferedReader(FileReader(file), IO_BUF_SIZE).use { reader ->
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                if (line!!.startsWith("Package: ")) count++
+    private fun mirrorBaseForIndexName(fileName: String): String =
+        if (fileName.contains("security.debian.org") || fileName.contains("debian-security")) {
+            SECURITY_MIRROR
+        } else {
+            DEBIAN_MIRROR
+        }
+
+    private fun resolveMirrorBaseForFilename(cleanFilename: String, fallbackMirror: String): String =
+        when {
+            cleanFilename.startsWith("pool/updates/") -> SECURITY_MIRROR
+            fallbackMirror.isNotBlank() -> fallbackMirror
+            else -> DEBIAN_MIRROR
+        }
+
+    private fun computeIndexStats(): AptIndexStats {
+        val files = findAllPackageIndexFiles()
+        var total = 0
+        for (index in files) {
+            BufferedReader(FileReader(index.file), IO_BUF_SIZE).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    if (line!!.startsWith("Package: ")) total++
+                }
             }
         }
-        return count
+        return AptIndexStats(indexedPackageCount = total, repoFileCount = files.size)
     }
 
     private fun parseStanzas(file: File, mirrorBase: String): List<DebianPackageInfo> {
@@ -422,7 +502,7 @@ class DebianAptClient(
         return list
     }
 
-    private fun parseSingleStanza(raw: String, mirrorBase: String): DebianPackageInfo? {
+    private fun parseSingleStanza(raw: String, sourceMirrorBase: String): DebianPackageInfo? {
         var name = ""
         var version = ""
         var arch = ""
@@ -444,7 +524,16 @@ class DebianAptClient(
             }
         }
         if (name.isEmpty()) return null
-        return DebianPackageInfo(name, version, arch, section, size, desc, filename, sha, mirrorBase, raw.trimEnd())
+        val effectiveMirror = resolveMirrorBaseForFilename(filename.trimStart('/'), sourceMirrorBase)
+        return DebianPackageInfo(name, version, arch, section, size, desc, filename, sha, effectiveMirror, raw.trimEnd())
+    }
+
+    private fun replaceFile(src: File, dst: File) {
+        if (dst.exists()) dst.delete()
+        if (!src.renameTo(dst)) {
+            src.copyTo(dst, overwrite = true)
+            src.delete()
+        }
     }
 
     private fun copyStreamCancellable(
@@ -497,7 +586,6 @@ class DebianAptClient(
         var i = 0
         var j = 0
         while (i < a.length || j < b.length) {
-            // Non-digit segment
             while ((i < a.length && !a[i].isDigit()) || (j < b.length && !b[j].isDigit())) {
                 val ac = if (i < a.length && !a[i].isDigit()) debCharOrder(a[i]) else 0
                 val bc = if (j < b.length && !b[j].isDigit()) debCharOrder(b[j]) else 0
@@ -505,7 +593,6 @@ class DebianAptClient(
                 if (i < a.length && !a[i].isDigit()) i++
                 if (j < b.length && !b[j].isDigit()) j++
             }
-            // Digit segment
             val iStart = i
             while (i < a.length && a[i].isDigit()) i++
             val jStart = j
@@ -541,6 +628,8 @@ class DebianAptClient(
         else -> "$bytes B"
     }
 
+    private fun formatCount(n: Int): String = String.format(Locale.US, "%,d", n)
+
     private data class MirrorTarget(
         val label: String,
         val url: String,
@@ -548,8 +637,14 @@ class DebianAptClient(
         val isGzipped: Boolean = false
     )
 
+    private data class PackageIndexFile(
+        val file: File,
+        val mirrorBase: String
+    )
+
     companion object {
-        private const val DEBIAN_MIRROR = "https://deb.debian.org/debian"
+        const val DEBIAN_MIRROR = "https://deb.debian.org/debian"
+        const val SECURITY_MIRROR = "https://security.debian.org/debian-security"
         private const val IO_BUF_SIZE = 64 * 1024
     }
 }

@@ -40,6 +40,7 @@ class LocalShellBackend(
     private val workspace = DebianWorkspaceManager(context)
     private val safResolver = SafBridgeResolver(context)
     private val aptClient = DebianAptClient(workspace)
+    private val curlClient = CurlClient(workspace.homeDir)
     private val extractor = RootfsExtractor(workspace)
 
     @Volatile
@@ -140,15 +141,16 @@ class LocalShellBackend(
             "sudo" -> handleSudo(args)
             "apt", "apt-get" -> handleRealApt(args)
             "dpkg" -> handleRealDpkg(args)
+            "curl" -> handleCurl(args)
             "free" -> handleRealFree(trimmed)
-            "ls" -> if (!tryHandleSafLs(args)) runRealShellCommand(rewriteRootfsPaths(trimmed))
-            "cat" -> if (!tryHandleSafCat(args)) runRealShellCommand(rewriteRootfsPaths(trimmed))
+            "ls" -> if (!tryHandleSafLs(args)) runRealShellCommand(rewriteRootfsPaths(trimmed), cmd)
+            "cat" -> if (!tryHandleSafCat(args)) runRealShellCommand(rewriteRootfsPaths(trimmed), cmd)
             else -> {
                 if (trimmed == "./.startup.sh" || trimmed == "sh ~/.startup.sh") {
                     workspace.syncStartupScript(startupScriptProvider())
-                    runRealShellCommand("sh ${workspace.startupScriptFile.absolutePath}")
+                    runRealShellCommand("sh ${workspace.startupScriptFile.absolutePath}", "sh")
                 } else {
-                    runRealShellCommand(rewriteRootfsPaths(trimmed))
+                    runRealShellCommand(rewriteRootfsPaths(trimmed), cmd)
                 }
             }
         }
@@ -167,7 +169,7 @@ class LocalShellBackend(
         val basePrefix = if (prefix.contains(' ')) prefix.substringBeforeLast(' ') + " " else ""
         val fileNames = currentDir.listFiles()?.map { if (it.isDirectory) "${it.name}/" else it.name }.orEmpty()
         val commands = listOf(
-            "help", "ls", "ls -la", "ls ~/android/Downloads", "cd", "pwd", "clear",
+            "help", "ls", "ls -la", "ls ~/android/Downloads", "cd", "pwd", "clear", "curl ",
             "apt update", "apt upgrade", "apt list", "apt search ", "apt show ", "apt download ", "apt install ", "dpkg -l",
             "cat /etc/os-release", "cat /etc/debian_version", "cat /etc/apt/sources.list",
             "cat README.md", "cat ~/.startup.sh", "cat /etc/image-manifest.json",
@@ -341,8 +343,15 @@ class LocalShellBackend(
                 activeJob = scope.launch {
                     try {
                         aptClient.findPackage(name).onSuccess { pkg ->
-                            if (pkg == null) emitText("${ANSI_RED}E:${ANSI_RESET} Unable to locate package $name\n")
-                            else emitText(pkg.rawStanza + "\n")
+                            if (pkg == null) {
+                                val stats = aptClient.getIndexStats()
+                                emitText(
+                                    "${ANSI_RED}E:${ANSI_RESET} Unable to locate package '$name' " +
+                                        "${ANSI_DIM}(searched ${String.format(Locale.US, "%,d", stats.indexedPackageCount)} indexed packages across ${stats.repoFileCount} indexes — run 'apt update' to refresh)${ANSI_RESET}\n"
+                                )
+                            } else {
+                                emitText(pkg.rawStanza + "\n")
+                            }
                         }.onFailure { err ->
                             emitText("${ANSI_RED}E:${ANSI_RESET} ${err.message}\n")
                         }
@@ -370,12 +379,19 @@ class LocalShellBackend(
                             emitText("${ANSI_RED}E:${ANSI_RESET} ${err.message ?: "Package index missing. Run 'apt update' first."}\n")
                         }.onSuccess { pkg ->
                             if (pkg == null) {
-                                emitText("${ANSI_RED}E:${ANSI_RESET} Unable to locate package '$name'\n")
+                                val stats = aptClient.getIndexStats()
+                                emitText(
+                                    "${ANSI_RED}E:${ANSI_RESET} Unable to locate package '$name' " +
+                                        "${ANSI_DIM}(searched ${String.format(Locale.US, "%,d", stats.indexedPackageCount)} indexed packages across ${stats.repoFileCount} indexes — run 'apt update' to refresh)${ANSI_RESET}\n"
+                                )
                             } else {
                                 aptClient.fetchDebPackage(pkg) { line -> emitText("$line\n") }
                                     .onSuccess {
                                         if (sub == "install") {
                                             emitText("${ANSI_YELLOW}Note:${ANSI_RESET} Real .deb downloaded & SHA-256 verified in var/cache/apt/archives/. Executing Debian ELF binaries/postinst scripts requires PRoot/QEMU or root (blocked by Android SELinux W^X).\n")
+                                            if (name.equals("curl", ignoreCase = true)) {
+                                                emitText("${ANSI_GREEN}Tip:${ANSI_RESET} DebTerm includes a built-in 'curl' command (try: curl -I https://example.com).\n")
+                                            }
                                         }
                                     }
                                     .onFailure { err ->
@@ -427,10 +443,31 @@ class LocalShellBackend(
         }
     }
 
+    private suspend fun handleCurl(args: List<String>) {
+        status = BackendStatus.BACKGROUND_JOB_RUNNING
+        onJobStateChanged(true, "curl")
+        activeJob = scope.launch {
+            try {
+                val exit = curlClient.execute(args, currentDir) { chunk -> emitText(chunk) }
+                if (exit != 0) {
+                    emitText("${ANSI_DIM}[exit $exit]${ANSI_RESET}\n")
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } finally {
+                activeJob = null
+                if (status != BackendStatus.CLOSED) {
+                    status = BackendStatus.CONNECTED
+                    onJobStateChanged(false, null)
+                }
+            }
+        }
+    }
+
     private suspend fun handleRealFree(rawCmd: String) {
         // Use real /proc/meminfo if Android Toybox `free` does not support -h
         val script = "free -h 2>/dev/null || cat /proc/meminfo | head -n 6"
-        runRealShellCommand(script)
+        runRealShellCommand(script, "free")
     }
 
     private suspend fun handleCd(args: List<String>) {
@@ -513,7 +550,7 @@ class LocalShellBackend(
             .replace("/var/lib/dpkg/status", "$root/var/lib/dpkg/status")
     }
 
-    private suspend fun runRealShellCommand(commandLine: String) {
+    private suspend fun runRealShellCommand(commandLine: String, invokedCmd: String = "") {
         status = BackendStatus.BACKGROUND_JOB_RUNNING
         onJobStateChanged(true, commandLine.take(24))
 
@@ -534,14 +571,30 @@ class LocalShellBackend(
                 val proc = pb.start()
                 activeProcess = proc
 
+                var notFoundSeen = false
                 BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
                     var line: String?
                     while (reader.readLine().also { line = it } != null) {
-                        emitText(line + "\n")
+                        val l = line!!
+                        if (l.contains("inaccessible or not found") || l.contains(": not found")) {
+                            notFoundSeen = true
+                        }
+                        emitText(l + "\n")
                     }
                 }
                 val exitCode = proc.waitFor()
-                if (exitCode != 0) {
+                if (exitCode == 127 && notFoundSeen && invokedCmd.isNotBlank()) {
+                    val cachedDeb = aptClient.findCachedDeb(invokedCmd)
+                    if (cachedDeb != null) {
+                        emitText(
+                            "${ANSI_YELLOW}DebTerm:${ANSI_RESET} '$invokedCmd' is downloaded & verified in " +
+                                "var/cache/apt/archives/${cachedDeb.name}, but Android's non-root /system/bin/sh " +
+                                "cannot execute Debian glibc ELF binaries natively.\n"
+                        )
+                    } else {
+                        emitText("${ANSI_DIM}[exit $exitCode]${ANSI_RESET}\n")
+                    }
+                } else if (exitCode != 0) {
                     emitText("${ANSI_DIM}[exit $exitCode]${ANSI_RESET}\n")
                 }
             } catch (t: Throwable) {
@@ -595,6 +648,7 @@ class LocalShellBackend(
         dpkg -l [filter] — Table of rootfs packages
 
         ${ANSI_CYAN}Files & Shell (/system/bin/sh)${ANSI_RESET}
+        curl [-I|-L|-s|-o file] <url> — Built-in HTTPS client
         cat /etc/os-release — Read Debian metadata
         ls [-la] [path] — List workspace files
         ls ~/android/<Folder> — List SAF folder
