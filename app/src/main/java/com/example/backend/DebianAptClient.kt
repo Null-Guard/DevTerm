@@ -6,6 +6,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.File
@@ -72,36 +73,45 @@ class DebianAptClient(
         val targets = listOf(
             MirrorTarget(
                 label = "deb.debian.org/debian $suite InRelease",
-                url = "https://deb.debian.org/debian/dists/$suite/InRelease",
+                urls = listOf("https://deb.debian.org/debian/dists/$suite/InRelease"),
                 cacheName = "deb.debian.org_debian_dists_${suite}_InRelease"
             ),
             MirrorTarget(
                 label = "deb.debian.org/debian $suite-updates InRelease",
-                url = "https://deb.debian.org/debian/dists/$suite-updates/InRelease",
+                urls = listOf("https://deb.debian.org/debian/dists/$suite-updates/InRelease"),
                 cacheName = "deb.debian.org_debian_dists_${suite}-updates_InRelease"
             ),
             MirrorTarget(
                 label = "security.debian.org/debian-security $suite-security InRelease",
-                url = "https://security.debian.org/debian-security/dists/$suite-security/InRelease",
+                urls = listOf("https://security.debian.org/debian-security/dists/$suite-security/InRelease"),
                 cacheName = "security.debian.org_debian-security_dists_${suite}-security_InRelease"
             ),
             MirrorTarget(
                 label = "deb.debian.org/debian $suite/main $arch Packages",
-                url = "https://deb.debian.org/debian/dists/$suite/main/binary-$arch/Packages.gz",
+                urls = listOf(
+                    "https://deb.debian.org/debian/dists/$suite/main/binary-$arch/Packages.xz",
+                    "https://deb.debian.org/debian/dists/$suite/main/binary-$arch/Packages.gz"
+                ),
                 cacheName = "deb.debian.org_debian_dists_${suite}_main_binary-${arch}_Packages",
-                isGzipped = true
+                isCompressed = true
             ),
             MirrorTarget(
                 label = "deb.debian.org/debian $suite-updates/main $arch Packages",
-                url = "https://deb.debian.org/debian/dists/$suite-updates/main/binary-$arch/Packages.gz",
+                urls = listOf(
+                    "https://deb.debian.org/debian/dists/$suite-updates/main/binary-$arch/Packages.xz",
+                    "https://deb.debian.org/debian/dists/$suite-updates/main/binary-$arch/Packages.gz"
+                ),
                 cacheName = "deb.debian.org_debian_dists_${suite}-updates_main_binary-${arch}_Packages",
-                isGzipped = true
+                isCompressed = true
             ),
             MirrorTarget(
                 label = "security.debian.org/debian-security $suite-security/main $arch Packages",
-                url = "https://security.debian.org/debian-security/dists/$suite-security/main/binary-$arch/Packages.gz",
+                urls = listOf(
+                    "https://security.debian.org/debian-security/dists/$suite-security/main/binary-$arch/Packages.xz",
+                    "https://security.debian.org/debian-security/dists/$suite-security/main/binary-$arch/Packages.gz"
+                ),
                 cacheName = "security.debian.org_debian-security_dists_${suite}-security_main_binary-${arch}_Packages",
-                isGzipped = true
+                isCompressed = true
             )
         )
 
@@ -113,73 +123,90 @@ class DebianAptClient(
         targets.forEach { target ->
             coroutineContext.ensureActive()
             hitCount++
-            try {
-                val req = Request.Builder()
-                    .url(target.url)
-                    .header("User-Agent", "DebTerm-APT/1.0")
-                    .header("Accept-Encoding", "identity")
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        onLine("\u001B[31mErr:$hitCount\u001B[0m ${target.label} (HTTP ${resp.code})")
-                        failures++
-                        return@use
-                    }
-                    val body = resp.body ?: run {
-                        onLine("\u001B[31mErr:$hitCount\u001B[0m ${target.label} (empty body)")
-                        failures++
-                        return@use
-                    }
-                    val outFile = File(aptListsDir, target.cacheName)
-                    val tmpFile = File(aptListsDir, "${target.cacheName}.tmp")
-                    if (target.isGzipped) {
-                        val gzTmp = File(aptListsDir, "${target.cacheName}.gz")
-                        var dlBytes = 0L
-                        var unpackedBytes = 0L
-                        try {
-                            FileOutputStream(gzTmp).use { out ->
-                                dlBytes = copyStreamCancellable(body.byteStream(), out) {
-                                    coroutineContext.ensureActive()
-                                }
+            var succeeded = false
+            var lastError = "network error"
+
+            for (url in target.urls) {
+                coroutineContext.ensureActive()
+                try {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", "DebTerm-APT/1.0")
+                        .header("Accept-Encoding", "identity")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            lastError = "HTTP ${resp.code}"
+                            return@use
+                        }
+                        val body = resp.body ?: run {
+                            lastError = "empty body"
+                            return@use
+                        }
+                        val outFile = File(aptListsDir, target.cacheName)
+                        val tmpFile = File(aptListsDir, "${target.cacheName}.tmp")
+                        if (target.isCompressed) {
+                            val ext = when {
+                                url.endsWith(".xz", ignoreCase = true) -> ".xz"
+                                else -> ".gz"
                             }
-                            // decompressConcatenated = true handles multi-member Debian Packages.gz streams
-                            GzipCompressorInputStream(BufferedInputStream(gzTmp.inputStream(), IO_BUF_SIZE), true).use { gzIn ->
-                                FileOutputStream(tmpFile).use { out ->
-                                    unpackedBytes = copyStreamCancellable(gzIn, out) {
+                            val arcTmp = File(aptListsDir, "${target.cacheName}$ext")
+                            var dlBytes = 0L
+                            var unpackedBytes = 0L
+                            try {
+                                FileOutputStream(arcTmp).use { out ->
+                                    dlBytes = copyStreamCancellable(body.byteStream(), out) {
                                         coroutineContext.ensureActive()
                                     }
                                 }
-                            }
-                            if (unpackedBytes <= 0L) {
-                                throw IllegalStateException("Decompressed Packages index is empty")
-                            }
-                            replaceFile(tmpFile, outFile)
-                        } finally {
-                            gzTmp.delete()
-                            tmpFile.delete()
-                        }
-                        totalBytes += dlBytes
-                        onLine("\u001B[36mGet:$hitCount\u001B[0m ${target.label} [${formatBytes(dlBytes)} → ${formatBytes(unpackedBytes)}]")
-                    } else {
-                        val bytes = try {
-                            FileOutputStream(tmpFile).use { out ->
-                                copyStreamCancellable(body.byteStream(), out) {
-                                    coroutineContext.ensureActive()
+                                val streamIn = BufferedInputStream(arcTmp.inputStream(), IO_BUF_SIZE)
+                                val decompressor = if (ext == ".xz") {
+                                    XZCompressorInputStream(streamIn, true)
+                                } else {
+                                    GzipCompressorInputStream(streamIn, true)
                                 }
-                            }.also {
+                                decompressor.use { decIn ->
+                                    FileOutputStream(tmpFile).use { out ->
+                                        unpackedBytes = copyStreamCancellable(decIn, out) {
+                                            coroutineContext.ensureActive()
+                                        }
+                                    }
+                                }
                                 replaceFile(tmpFile, outFile)
+                            } finally {
+                                arcTmp.delete()
+                                tmpFile.delete()
                             }
-                        } finally {
-                            tmpFile.delete()
+                            totalBytes += dlBytes
+                            val fmtTag = if (ext == ".xz") "xz" else "gz"
+                            onLine("\u001B[36mGet:$hitCount\u001B[0m ${target.label} [$fmtTag ${formatBytes(dlBytes)} → ${formatBytes(unpackedBytes)}]")
+                        } else {
+                            val bytes = try {
+                                FileOutputStream(tmpFile).use { out ->
+                                    copyStreamCancellable(body.byteStream(), out) {
+                                        coroutineContext.ensureActive()
+                                    }
+                                }.also {
+                                    replaceFile(tmpFile, outFile)
+                                }
+                            } finally {
+                                tmpFile.delete()
+                            }
+                            totalBytes += bytes
+                            onLine("\u001B[36mGet:$hitCount\u001B[0m ${target.label} [${formatBytes(bytes)}]")
                         }
-                        totalBytes += bytes
-                        onLine("\u001B[36mGet:$hitCount\u001B[0m ${target.label} [${formatBytes(bytes)}]")
+                        succeeded = true
                     }
+                    if (succeeded) break
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastError = t.message ?: "network error"
                 }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                onLine("\u001B[31mErr:$hitCount\u001B[0m ${target.label}: ${t.message ?: "network error"}")
+            }
+
+            if (!succeeded) {
+                onLine("\u001B[31mErr:$hitCount\u001B[0m ${target.label} ($lastError)")
                 failures++
             }
         }
@@ -632,9 +659,9 @@ class DebianAptClient(
 
     private data class MirrorTarget(
         val label: String,
-        val url: String,
+        val urls: List<String>,
         val cacheName: String,
-        val isGzipped: Boolean = false
+        val isCompressed: Boolean = false
     )
 
     private data class PackageIndexFile(
