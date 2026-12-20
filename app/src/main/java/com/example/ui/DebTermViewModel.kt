@@ -117,6 +117,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     private val backends = linkedMapOf<String, ProotDebianBackend>()
     private val pendingBuffers = mutableMapOf<String, StringBuilder>()
+    private val cachedTabHistories = mutableMapOf<String, List<String>>()
     private var downloadJob: Job? = null
     private var nextTabIndex = 2
     private var initialized = false
@@ -140,6 +141,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 totalBytes = if (installed) initialPrefs.imageMetadata.compressedSizeBytes else 0L,
                 computedSha256 = if (installed) initialPrefs.imageMetadata.verifiedSha256 else ""
             )
+
+            cachedTabHistories.clear()
+            cachedTabHistories.putAll(initialPrefs.tabHistories)
 
             // Always open directly into the live shell without blocking on a setup wizard
             initSessions(initialPrefs.savedTabs, initialPrefs.activeTabId)
@@ -170,6 +174,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             )
             val result = extractor.extractRealRootfs(archiveFile, sha256)
             result.onSuccess { summary ->
+                withContext(Dispatchers.IO) {
+                    ProotDebianBackend.configureRootfsEnvironment(appContext, summary.rootDir)
+                }
                 _downloadProgress.value = ImageDownloadProgress(
                     stage = ImageStage.READY,
                     progress = 1f,
@@ -301,6 +308,11 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             startupScriptProvider = { preferences.value.startupScript },
             imageVersionProvider = { preferences.value.imageMetadata.version },
             customRootfsPathProvider = { preferences.value.imageMetadata.customRootfsPath },
+            initialHistory = cachedTabHistories[id].orEmpty(),
+            onHistoryUpdated = { updated ->
+                cachedTabHistories[id] = updated
+                viewModelScope.launch { repository.saveTabHistory(id, updated) }
+            },
             onJobStateChanged = { running, jobLabel ->
                 _sessions.update { list ->
                     list.map { s ->
@@ -425,7 +437,11 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
         val backend = backends.remove(id)
         pendingBuffers.remove(id)
-        viewModelScope.launch { backend?.close() }
+        cachedTabHistories.remove(id)
+        viewModelScope.launch {
+            backend?.close()
+            repository.removeTabHistory(id)
+        }
         val remaining = currentList.filterNot { it.id == id }
         _sessions.value = remaining
         if (_activeTabId.value == id) {
@@ -625,6 +641,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 _isImageInstalled.value = true
                 refreshStorageStats()
                 resolved.extractionSummary?.let { summary ->
+                    withContext(Dispatchers.IO) {
+                        ProotDebianBackend.configureRootfsEnvironment(appContext, summary.rootDir)
+                    }
                     val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
                     backends[_activeTabId.value]?.emitSystemNotice(
                         "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks.\n\u001B[2m$diag\u001B[0m"
@@ -677,6 +696,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 _isImageInstalled.value = true
                 refreshStorageStats()
                 resolved.extractionSummary?.let { summary ->
+                    withContext(Dispatchers.IO) {
+                        ProotDebianBackend.configureRootfsEnvironment(appContext, summary.rootDir)
+                    }
                     val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
                     backends[_activeTabId.value]?.emitSystemNotice(
                         "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks.\n\u001B[2m$diag\u001B[0m"

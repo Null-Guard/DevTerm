@@ -28,6 +28,7 @@ class DebTermPreferencesRepository(private val context: Context) {
         val SHOW_EXTRA_KEYS = booleanPreferencesKey("show_extra_keys")
         val ACTIVE_TAB_ID = stringPreferencesKey("active_tab_id")
         val SAVED_TABS_JSON = stringPreferencesKey("saved_tabs_json")
+        val TAB_HISTORIES_JSON = stringPreferencesKey("tab_histories_json")
         val BRIDGED_FOLDERS_JSON = stringPreferencesKey("bridged_folders_json")
         val IMAGE_STAGE = stringPreferencesKey("image_stage")
         val IMAGE_VERSION = stringPreferencesKey("image_version")
@@ -50,6 +51,7 @@ class DebTermPreferencesRepository(private val context: Context) {
 
     val preferencesFlow: Flow<AppPreferencesState> = context.debTermDataStore.data.map { prefs ->
         val tabs = parseTabs(prefs[Keys.SAVED_TABS_JSON])
+        val histories = parseTabHistories(prefs[Keys.TAB_HISTORIES_JSON])
         val folders = parseFolders(prefs[Keys.BRIDGED_FOLDERS_JSON])
         val stageStr = prefs[Keys.IMAGE_STAGE] ?: ImageStage.NOT_INSTALLED.name
         val stage = runCatching { ImageStage.valueOf(stageStr) }.getOrDefault(ImageStage.NOT_INSTALLED)
@@ -73,6 +75,7 @@ class DebTermPreferencesRepository(private val context: Context) {
             showExtraKeys = prefs[Keys.SHOW_EXTRA_KEYS] ?: true,
             activeTabId = prefs[Keys.ACTIVE_TAB_ID] ?: tabs.first().id,
             savedTabs = tabs,
+            tabHistories = histories,
             bridgedFolders = folders,
             imageMetadata = DebianImageMetadata(
                 stage = resolvedSavedStage,
@@ -124,6 +127,28 @@ class DebTermPreferencesRepository(private val context: Context) {
         context.debTermDataStore.edit {
             it[Keys.SAVED_TABS_JSON] = array.toString()
             it[Keys.ACTIVE_TAB_ID] = activeTabId
+        }
+    }
+
+    suspend fun saveTabHistory(tabId: String, history: List<String>) {
+        val capped = history.takeLast(MAX_PERSISTED_HISTORY)
+        context.debTermDataStore.edit { prefs ->
+            val root = runCatching {
+                JSONObject(prefs[Keys.TAB_HISTORIES_JSON] ?: "{}")
+            }.getOrDefault(JSONObject())
+            val arr = JSONArray()
+            capped.forEach { arr.put(it) }
+            root.put(tabId, arr)
+            prefs[Keys.TAB_HISTORIES_JSON] = root.toString()
+        }
+    }
+
+    suspend fun removeTabHistory(tabId: String) {
+        context.debTermDataStore.edit { prefs ->
+            val raw = prefs[Keys.TAB_HISTORIES_JSON] ?: return@edit
+            val root = runCatching { JSONObject(raw) }.getOrNull() ?: return@edit
+            root.remove(tabId)
+            prefs[Keys.TAB_HISTORIES_JSON] = root.toString()
         }
     }
 
@@ -231,7 +256,29 @@ class DebTermPreferencesRepository(private val context: Context) {
         }.getOrDefault(defaultBridgedFolders())
     }
 
+    private fun parseTabHistories(json: String?): Map<String, List<String>> {
+        if (json.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(json)
+            val result = mutableMapOf<String, List<String>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val tabId = keys.next()
+                val arr = obj.optJSONArray(tabId) ?: continue
+                val items = buildList {
+                    for (i in 0 until arr.length()) {
+                        val entry = arr.optString(i, "")
+                        if (entry.isNotEmpty()) add(entry)
+                    }
+                }
+                if (items.isNotEmpty()) result[tabId] = items.takeLast(MAX_PERSISTED_HISTORY)
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
     companion object {
         const val DEFAULT_TRIXIE_URL = "https://images.linuxcontainers.org/images/debian/trixie/arm64/default/"
+        private const val MAX_PERSISTED_HISTORY = 100
     }
 }

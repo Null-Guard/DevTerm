@@ -56,6 +56,7 @@ data class AppPreferencesState(
     val showExtraKeys: Boolean = true,
     val activeTabId: String = "tab_1",
     val savedTabs: List<SavedTabMeta> = listOf(SavedTabMeta("tab_1", "debian-1")),
+    val tabHistories: Map<String, List<String>> = emptyMap(),
     val bridgedFolders: List<BridgedFolder> = defaultBridgedFolders(),
     val imageMetadata: DebianImageMetadata = DebianImageMetadata(),
     val startupScript: String = DebianWorkspaceManager.DEFAULT_STARTUP_SCRIPT,

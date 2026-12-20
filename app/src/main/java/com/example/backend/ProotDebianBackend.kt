@@ -1,7 +1,9 @@
 package com.example.backend
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Environment
+import android.system.Os
 import com.example.data.BridgedFolder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,9 +14,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 
 data class ProotRuntimeStatus(
@@ -53,6 +57,8 @@ class ProotDebianBackend(
     private val startupScriptProvider: () -> String = { DebianWorkspaceManager.DEFAULT_STARTUP_SCRIPT },
     private val imageVersionProvider: () -> String = { "Debian 13 (Trixie) arm64" },
     private val customRootfsPathProvider: () -> String = { "" },
+    initialHistory: List<String> = emptyList(),
+    private val onHistoryUpdated: (List<String>) -> Unit = {},
     private val onJobStateChanged: (Boolean, String?) -> Unit = { _, _ -> },
     private val onCwdChanged: (String) -> Unit = {}
 ) : TerminalBackend {
@@ -83,6 +89,16 @@ class ProotDebianBackend(
     private var prootStdin: OutputStream? = null
     private var readerJob: Job? = null
     private var fallbackForwardJob: Job? = null
+
+    private val historyLock = Any()
+    private val commandHistory = initialHistory.takeLast(MAX_HISTORY_SIZE).toMutableList()
+    private var historyIndex: Int = commandHistory.size
+    private var historyDraft: String = ""
+
+    @Volatile
+    private var currentCwdLabel: String = "~"
+    @Volatile
+    private var isCommandRunning: Boolean = false
 
     val isUsingProot: Boolean
         get() = runtimeStatus.isActive && prootProcess != null
@@ -120,6 +136,9 @@ class ProotDebianBackend(
             val loaderFile = runtimeStatus.loaderBinaryFile ?: File(nativeDirPath, "libproot-loader.so")
             val prootTmpDir = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
             val rootDir = resolveActiveRootDir(context, customRootfsPathProvider())
+            withContext(Dispatchers.IO) {
+                configureRootfsEnvironment(context, rootDir)
+            }
 
             val cmd = buildProotCommand(prootBin, rootDir, bridgedFoldersProvider())
             val pb = ProcessBuilder(cmd)
@@ -136,19 +155,32 @@ class ProotDebianBackend(
             prootProcess = proc
             prootStdin = proc.outputStream
             status = BackendStatus.CONNECTED
+            currentCwdLabel = "~"
+            isCommandRunning = false
             onCwdChanged("~")
+            onJobStateChanged(false, null)
             emitText("\u001B[32mDebian 13 · PRoot Ready\u001B[0m\n")
 
             readerJob = scope.launch {
                 val input: InputStream = proc.inputStream
-                val buf = ByteArray(4096)
+                val reader = InputStreamReader(input, Charsets.UTF_8)
+                val buf = CharArray(4096)
+                val pending = StringBuilder()
+                var lastEmittedChar = '\n'
                 try {
                     while (true) {
-                        val read = input.read(buf)
+                        val read = reader.read(buf)
                         if (read == -1) break
-                        _outputFlow.emit(buf.copyOf(read))
+                        pending.append(buf, 0, read)
+                        lastEmittedChar = processStreamChunk(pending, lastEmittedChar)
+                    }
+                    if (pending.isNotEmpty()) {
+                        val tail = pending.toString()
+                        pending.setLength(0)
+                        emitText(tail)
                     }
                 } finally {
+                    isCommandRunning = false
                     onJobStateChanged(false, null)
                     if (status != BackendStatus.CLOSED) status = BackendStatus.DISCONNECTED
                 }
@@ -156,6 +188,8 @@ class ProotDebianBackend(
         } catch (t: Throwable) {
             prootProcess = null
             prootStdin = null
+            isCommandRunning = false
+            onJobStateChanged(false, null)
             emitText(
                 "\u001B[31mPRoot start failed:\u001B[0m ${t.message}\n" +
                     "\u001B[2m${runtimeStatus.diagnosticReport}\u001B[0m\n"
@@ -170,9 +204,100 @@ class ProotDebianBackend(
         }
     }
 
+    private suspend fun processStreamChunk(pending: StringBuilder, initialLastChar: Char): Char {
+        var lastChar = initialLastChar
+        while (pending.isNotEmpty()) {
+            val startIdx = pending.indexOf(DONE_MARKER_START)
+            if (startIdx >= 0) {
+                if (startIdx > 0) {
+                    val before = pending.substring(0, startIdx)
+                    emitText(before)
+                    lastChar = before.last()
+                }
+                val endIdx = pending.indexOf(DONE_MARKER_END, startIdx + DONE_MARKER_START.length)
+                if (endIdx < 0) {
+                    // Wait for the remainder of the sentinel sequence
+                    if (startIdx > 0) pending.delete(0, startIdx)
+                    return lastChar
+                }
+                val payload = pending.substring(startIdx + DONE_MARKER_START.length, endIdx)
+                pending.delete(0, endIdx + DONE_MARKER_END.length)
+                handleDoneSentinel(payload, lastChar)
+                lastChar = '\n'
+            } else {
+                val keepLen = trailingMarkerPrefixLength(pending)
+                val emitLen = pending.length - keepLen
+                if (emitLen > 0) {
+                    val chunk = pending.substring(0, emitLen)
+                    pending.delete(0, emitLen)
+                    emitText(chunk)
+                    lastChar = chunk.last()
+                }
+                return lastChar
+            }
+        }
+        return lastChar
+    }
+
+    private fun trailingMarkerPrefixLength(text: CharSequence): Int {
+        val maxCheck = minOf(text.length, DONE_MARKER_START.length - 1)
+        for (len in maxCheck downTo 1) {
+            var match = true
+            val startOffset = text.length - len
+            for (i in 0 until len) {
+                if (text[startOffset + i] != DONE_MARKER_START[i]) {
+                    match = false
+                    break
+                }
+            }
+            if (match) return len
+        }
+        return 0
+    }
+
+    private suspend fun handleDoneSentinel(payload: String, lastEmittedChar: Char) {
+        val colonIdx = payload.indexOf(':')
+        if (colonIdx >= 0 && colonIdx + 1 < payload.length) {
+            val rawPwd = payload.substring(colonIdx + 1).trim()
+            if (rawPwd.isNotEmpty()) {
+                val formatted = formatProotCwd(rawPwd)
+                currentCwdLabel = formatted
+                onCwdChanged(formatted)
+            }
+        }
+        if (lastEmittedChar != '\n' && lastEmittedChar != '\r') {
+            emitText("\n")
+        }
+        isCommandRunning = false
+        onJobStateChanged(false, null)
+    }
+
+    private fun formatProotCwd(rawPwd: String): String = when {
+        rawPwd == "/root" -> "~"
+        rawPwd.startsWith("/root/") -> "~" + rawPwd.removePrefix("/root")
+        else -> rawPwd
+    }
+
     override suspend fun write(bytes: ByteArray) {
         if (!isUsingProot) {
             fallbackBackend.write(bytes)
+            return
+        }
+        val raw = bytes.toString(Charsets.UTF_8)
+        if (raw == "\u0003") {
+            runCatching {
+                prootStdin?.apply {
+                    write(bytes)
+                    flush()
+                }
+            }
+            emitText("^C\n")
+            isCommandRunning = false
+            onJobStateChanged(false, null)
+            return
+        }
+        if (raw == "\u000C") {
+            emitText("\u001B[2J\u001B[H")
             return
         }
         runCatching {
@@ -184,12 +309,65 @@ class ProotDebianBackend(
     }
 
     suspend fun executeLine(command: String) {
+        val cleanCmd = command.trimEnd('\r', '\n')
+        val trimmed = cleanCmd.trim()
+        if (trimmed.isNotEmpty()) {
+            recordCommandHistory(trimmed)
+        }
+
         if (!isUsingProot) {
-            fallbackBackend.executeLine(command)
+            fallbackBackend.executeLine(cleanCmd)
             return
         }
-        val line = if (command.endsWith("\n")) command else "$command\n"
-        write(line.toByteArray(Charsets.UTF_8))
+
+        // Echo prompt + submitted command because bash over a non-PTY pipe does not echo stdin
+        emitText("\u001B[32mdebian@local\u001B[0m:\u001B[34m$currentCwdLabel\u001B[0m$ $cleanCmd\n")
+
+        if (trimmed.isEmpty()) {
+            return
+        }
+        if (trimmed == "clear") {
+            emitText("\u001B[2J\u001B[H")
+            isCommandRunning = false
+            onJobStateChanged(false, null)
+            return
+        }
+
+        isCommandRunning = true
+        onJobStateChanged(true, trimmed.take(24))
+
+        if (trimmed == "exit" || trimmed == "logout") {
+            write("$cleanCmd\n".toByteArray(Charsets.UTF_8))
+            return
+        }
+
+        val wrapped = "$cleanCmd\n$SENTINEL_CMD\n"
+        val wrote = runCatching {
+            prootStdin?.apply {
+                write(wrapped.toByteArray(Charsets.UTF_8))
+                flush()
+            } != null
+        }.getOrDefault(false)
+
+        if (!wrote) {
+            isCommandRunning = false
+            onJobStateChanged(false, null)
+        }
+    }
+
+    private fun recordCommandHistory(command: String) {
+        val snapshot: List<String> = synchronized(historyLock) {
+            if (commandHistory.lastOrNull() != command) {
+                commandHistory.add(command)
+                if (commandHistory.size > MAX_HISTORY_SIZE) {
+                    commandHistory.removeAt(0)
+                }
+            }
+            historyIndex = commandHistory.size
+            historyDraft = ""
+            commandHistory.toList()
+        }
+        onHistoryUpdated(snapshot)
     }
 
     suspend fun emitSystemNotice(message: String) {
@@ -200,8 +378,27 @@ class ProotDebianBackend(
         }
     }
 
-    fun getHistoryEntry(delta: Int, currentText: String): String =
-        fallbackBackend.getHistoryEntry(delta, currentText)
+    fun getHistoryEntry(delta: Int, currentText: String): String {
+        synchronized(historyLock) {
+            if (commandHistory.isEmpty()) return currentText
+            if (delta < 0) {
+                if (historyIndex == commandHistory.size) {
+                    historyDraft = currentText
+                }
+                historyIndex = (historyIndex - 1).coerceAtLeast(0)
+                return commandHistory[historyIndex]
+            } else if (delta > 0) {
+                if (historyIndex >= commandHistory.size) return currentText
+                historyIndex = (historyIndex + 1).coerceAtMost(commandHistory.size)
+                return if (historyIndex == commandHistory.size) {
+                    historyDraft
+                } else {
+                    commandHistory[historyIndex]
+                }
+            }
+            return currentText
+        }
+    }
 
     fun completeCommand(prefix: String): String =
         fallbackBackend.completeCommand(prefix)
@@ -294,6 +491,113 @@ class ProotDebianBackend(
         private const val LIBTALLOC_ASSET_NAME = "libtalloc.so.2"
         private const val PROOT_LIB_NAME = "libproot.so"
         private const val PROOT_LOADER_NAME = "libproot-loader.so"
+        private const val MAX_HISTORY_SIZE = 200
+        private const val DONE_MARKER_START = "\u001B]999;__DEBTERM_DONE__:"
+        private const val DONE_MARKER_END = "\u0007"
+        private const val SENTINEL_CMD =
+            "__dt_ec=\$?; printf '\\033]999;__DEBTERM_DONE__:%d:%s\\007' \"\$__dt_ec\" \"\$PWD\""
+
+        /**
+         * Configures DNS (`etc/resolv.conf`), loopback (`etc/hosts`), Debian 13 APT
+         * repositories (`etc/apt/sources.list`), and sticky `/tmp` (`01777`) inside
+         * the extracted PRoot rootfs so networking, `apt`, and `dpkg` work reliably.
+         */
+        fun configureRootfsEnvironment(context: Context, rootDir: File) {
+            if (!rootDir.exists() || !rootDir.isDirectory) return
+
+            // 1. /etc/resolv.conf — remove any dangling symlink before writing a real file
+            val dnsServers = LinkedHashSet<String>()
+            runCatching {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val activeNet = cm?.activeNetwork
+                val props = if (activeNet != null) cm.getLinkProperties(activeNet) else null
+                props?.dnsServers?.forEach { addr ->
+                    val ip = addr.hostAddress?.trim().orEmpty()
+                    if (ip.isNotEmpty() && !ip.contains('%')) {
+                        dnsServers.add(ip)
+                    }
+                }
+            }
+            dnsServers.add("8.8.8.8")
+            dnsServers.add("1.1.1.1")
+            val resolvContent = dnsServers.joinToString("\n") { "nameserver $it" } + "\n"
+            replaceFileSafely(File(rootDir, "etc/resolv.conf"), resolvContent)
+
+            // 2. /etc/hosts — ensure IPv4 and IPv6 localhost entries exist
+            val hostsFile = File(rootDir, "etc/hosts")
+            val isHostsSymlink = runCatching {
+                android.system.OsConstants.S_ISLNK(Os.lstat(hostsFile.absolutePath).st_mode)
+            }.getOrDefault(false)
+            val existingHosts = if (!isHostsSymlink && hostsFile.exists() && hostsFile.isFile) {
+                runCatching { hostsFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            } else {
+                ""
+            }
+            val needsIpv4 = !existingHosts.contains("127.0.0.1") || !existingHosts.contains("localhost")
+            val needsIpv6 = !existingHosts.contains("::1")
+            if (isHostsSymlink || needsIpv4 || needsIpv6) {
+                val newHosts = buildString {
+                    appendLine("127.0.0.1 localhost")
+                    appendLine("::1 localhost ip6-localhost ip6-loopback")
+                    if (existingHosts.isNotBlank()) {
+                        existingHosts.lineSequence()
+                            .filterNot { line ->
+                                val t = line.trim()
+                                t.startsWith("127.0.0.1") || t.startsWith("::1")
+                            }
+                            .forEach { appendLine(it) }
+                    }
+                }
+                replaceFileSafely(hostsFile, newHosts)
+            }
+
+            // 3. /etc/apt/sources.list — point trixie-security at security.debian.org
+            val sourcesList = buildString {
+                appendLine("deb http://deb.debian.org/debian trixie main contrib non-free-firmware")
+                appendLine("deb http://deb.debian.org/debian trixie-updates main contrib non-free-firmware")
+                appendLine("deb http://security.debian.org/debian-security trixie-security main contrib non-free-firmware")
+            }
+            replaceFileSafely(File(rootDir, "etc/apt/sources.list"), sourcesList)
+
+            // Patch any deb822 debian.sources if it mistakenly routes debian-security through deb.debian.org
+            val deb822File = File(rootDir, "etc/apt/sources.list.d/debian.sources")
+            runCatching {
+                if (deb822File.exists() && deb822File.isFile) {
+                    val content = deb822File.readText(Charsets.UTF_8)
+                    val patched = content.replace(
+                        "http://deb.debian.org/debian-security",
+                        "http://security.debian.org/debian-security"
+                    ).replace(
+                        "https://deb.debian.org/debian-security",
+                        "http://security.debian.org/debian-security"
+                    )
+                    if (patched != content) {
+                        replaceFileSafely(deb822File, patched)
+                    }
+                }
+            }
+
+            // 4. /tmp — ensure sticky world-writable 1777 permissions for apt/dpkg under PRoot -0
+            val tmpDir = File(rootDir, "tmp").apply { mkdirs() }
+            runCatching {
+                Os.chmod(tmpDir.absolutePath, 0x3FF) // octal 01777
+            }
+        }
+
+        private fun replaceFileSafely(target: File, content: String) {
+            runCatching {
+                target.parentFile?.mkdirs()
+                runCatching {
+                    Os.lstat(target.absolutePath)
+                    Os.remove(target.absolutePath)
+                }
+                if (target.exists()) {
+                    target.delete()
+                }
+                target.writeText(content, Charsets.UTF_8)
+                runCatching { Os.chmod(target.absolutePath, 0x1A4) } // octal 0644
+            }
+        }
 
         /**
          * Copies `assets/libtalloc.so.2` into `files/lib/libtalloc.so.2` if missing or empty.
