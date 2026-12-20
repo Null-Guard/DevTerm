@@ -67,8 +67,8 @@ class LocalShellBackend(
         val rootfsReady = extractor.isExtracted()
         val banner = buildString {
             append("${ANSI_GREEN}$version${ANSI_RESET} ${ANSI_DIM}· Verified on disk${ANSI_RESET}\n")
-            append("${ANSI_DIM}Shell: /system/bin/sh · Rootfs: ${if (rootfsReady) "extracted" else "extracting…"} · $sessionLabel${ANSI_RESET}\n")
-            append("${ANSI_DIM}Real commands active (apt update/list/search/show, dpkg -l, ls, cat /etc/os-release, uname -a, df -h).${ANSI_RESET}\n\n")
+            append("${ANSI_DIM}Runtime: Bridge Ready — add libproot.so · Rootfs: ${if (rootfsReady) "extracted" else "extracting…"} · $sessionLabel${ANSI_RESET}\n")
+            append("${ANSI_DIM}Live Debian 13 APT & built-in curl active. Type 'help' for commands.${ANSI_RESET}\n\n")
         }
         emitText(banner)
         onCwdChanged(workspace.formatPromptPath(currentDir))
@@ -202,12 +202,9 @@ class LocalShellBackend(
     }
 
     private suspend fun handleSudo(args: List<String>) {
-        if (args.isEmpty()) {
-            emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} Non-root Android environment — root escalation (su/sudo) is not available.\n")
-            emitText("${ANSI_DIM}Run commands directly without sudo (for example: apt update, dpkg -l, ls -la).${ANSI_RESET}\n")
-        } else {
-            emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} unavailable in non-root Android app sandbox; cannot escalate privileges to root.\n")
-            emitText("${ANSI_DIM}Tip: Try running '${args.joinToString(" ")}' directly without sudo.${ANSI_RESET}\n")
+        emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} Simulated root (-0) activates automatically once libproot.so and a full Debian 13 rootfs are present.\n")
+        if (args.isNotEmpty()) {
+            emitText("${ANSI_DIM}In bridge mode, run commands directly (e.g. apt update, apt search, curl) without sudo.${ANSI_RESET}\n")
         }
     }
 

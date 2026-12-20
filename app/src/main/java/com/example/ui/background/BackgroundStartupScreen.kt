@@ -69,6 +69,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.backend.ProotRuntimeStatus
 import com.example.data.BackgroundMode
 import com.example.service.ServiceRuntimeStatus
 import com.example.ui.components.CompactActionButton
@@ -76,6 +77,7 @@ import com.example.ui.components.DebTermSectionCard
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.MetricMiniTile
 import com.example.ui.components.SectionEyebrow
+import com.example.ui.components.ServicesAndDaemonsCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.SubScreenHeader
 import com.example.ui.theme.HairlineBorder
@@ -90,18 +92,26 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
 fun BackgroundStartupScreen(
     serviceStatus: ServiceRuntimeStatus,
+    prootStatus: ProotRuntimeStatus,
     activeSessionCount: Int,
     backgroundMode: BackgroundMode,
     batteryThreshold: Int,
+    wakeLockEnabled: Boolean,
+    runStartupOnLaunch: Boolean,
     autoStartOnBoot: Boolean,
+    lastBootTriggerMs: Long,
     startupScript: String,
     onSelectMode: (BackgroundMode) -> Unit,
     onBatteryThresholdChange: (Int) -> Unit,
+    onToggleWakeLock: (Boolean) -> Unit,
+    onToggleRunStartupOnLaunch: (Boolean) -> Unit,
     onToggleAutoStart: (Boolean) -> Unit,
     onSaveStartupScript: (String) -> Unit,
     onStartServer: () -> Unit,
@@ -202,6 +212,15 @@ fun BackgroundStartupScreen(
                             value = if (serviceStatus.isRunning) "${serviceStatus.estimatedMemoryMb} MB" else "0 MB",
                             valueColor = if (serviceStatus.isRunning) accent else TextMuted,
                             modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (serviceStatus.activeServices.isNotEmpty()) {
+                        MetricMiniTile(
+                            label = "Active Background Services",
+                            value = serviceStatus.activeServices.joinToString(" · "),
+                            valueColor = StatusSuccess,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
 
@@ -306,14 +325,117 @@ fun BackgroundStartupScreen(
                             inactiveTrackColor = SurfaceElevated2
                         )
                     )
+
+                    HairlineDivider()
+
+                    // Optional Partial WakeLock toggle with battery warning
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Keep CPU awake (Partial WakeLock)",
+                                style = MaterialTheme.typography.titleSmall.copy(fontSize = 12.sp),
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Prevents deep sleep for agents like OpenClaw — uses slightly more battery.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                                color = if (wakeLockEnabled) StatusWarning else TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = wakeLockEnabled,
+                            onCheckedChange = onToggleWakeLock,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = ObsidianBg,
+                                checkedTrackColor = accent,
+                                uncheckedThumbColor = TextMuted,
+                                uncheckedTrackColor = SurfaceElevated2,
+                                uncheckedBorderColor = HairlineBorder
+                            ),
+                            modifier = Modifier
+                                .scale(0.82f)
+                                .testTag("wakelock_switch")
+                        )
+                    }
+
+                    // Quick Eco Mode toggle
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Eco Mode (idle wakeup throttling)",
+                                style = MaterialTheme.typography.titleSmall.copy(fontSize = 12.sp),
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Extends idle check intervals to avoid slowing down your phone.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                                color = TextMuted
+                            )
+                        }
+                        Switch(
+                            checked = backgroundMode == BackgroundMode.ECO,
+                            onCheckedChange = { ecoOn ->
+                                onSelectMode(if (ecoOn) BackgroundMode.ECO else BackgroundMode.KEEP_ALIVE)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = ObsidianBg,
+                                checkedTrackColor = accent,
+                                uncheckedThumbColor = TextMuted,
+                                uncheckedTrackColor = SurfaceElevated2,
+                                uncheckedBorderColor = HairlineBorder
+                            ),
+                            modifier = Modifier
+                                .scale(0.82f)
+                                .testTag("eco_mode_switch")
+                        )
+                    }
                 }
+
+                // Services & Daemons helper card (non-systemd PRoot workarounds)
+                SectionEyebrow("PRoot Runtime & Services")
+                ServicesAndDaemonsCard(
+                    prootStatus = prootStatus,
+                    runStartupOnLaunch = runStartupOnLaunch,
+                    onToggleRunStartupOnLaunch = onToggleRunStartupOnLaunch
+                )
 
                 // Auto-start on Boot & Startup Script
                 SectionEyebrow("Boot & Startup")
                 DebTermSectionCard(
                     title = "Auto-Start & ~/.startup.sh",
-                    subtitle = "Automatically launch background services like an AI gateway or daemon on boot."
+                    subtitle = "Automatically launch background services like pm2 or OpenClaw on boot.",
+                    trailing = {
+                        StatusPill(
+                            text = if (autoStartOnBoot) "ENABLED" else "DISABLED",
+                            color = if (autoStartOnBoot) StatusSuccess else TextMuted
+                        )
+                    }
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MetricMiniTile(
+                            label = "Last Boot Trigger",
+                            value = formatBootTime(lastBootTriggerMs),
+                            valueColor = if (lastBootTriggerMs > 0L) accent else TextMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MetricMiniTile(
+                            label = "Active Services",
+                            value = if (serviceStatus.isRunning) "${serviceStatus.activeServices.size} running" else "0 running",
+                            valueColor = if (serviceStatus.isRunning) StatusSuccess else TextMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -382,7 +504,7 @@ fun BackgroundStartupScreen(
                             testTag = "save_startup_script_button"
                         )
                         CompactActionButton(
-                            label = "Run in Terminal",
+                            label = "Test Startup Script",
                             icon = Icons.Outlined.Terminal,
                             onClick = {
                                 onSaveStartupScript(scriptDraft)
@@ -489,38 +611,59 @@ fun BatteryOnboardingChecklistCard(
             }
         }
 
-        // Friendly OEM Battery Tip Card
-        Row(
+        // Friendly OEM Battery Tip Card with one-tap App Info launcher
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(StatusInfo.copy(alpha = 0.08f))
                 .border(1.dp, StatusInfo.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
                 .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.Top
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Info,
-                contentDescription = null,
-                tint = StatusInfo,
-                modifier = Modifier
-                    .padding(top = 1.dp)
-                    .size(16.dp)
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Samsung, Xiaomi, Oppo, Vivo & Realme tip",
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    color = TextPrimary
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Info,
+                    contentDescription = null,
+                    tint = StatusInfo,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(16.dp)
                 )
-                Text(
-                    text = "Open App Info → Battery and select \"Unrestricted\" (or disable Auto-Freeze / Sleep) so background processes never get paused like other terminal apps.",
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp, lineHeight = 15.sp),
-                    color = TextSecondary
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = "Unrestricted Battery (${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }})",
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "• Samsung: Battery → Unrestricted (remove from Deep Sleep)\n" +
+                            "• Xiaomi / Redmi: Battery saver → No restrictions + Autostart ON\n" +
+                            "• Oppo / Realme / Vivo: Allow background activity + Lock in recents",
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp, lineHeight = 15.sp),
+                        color = TextSecondary
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                CompactActionButton(
+                    label = "Open App Info",
+                    onClick = {
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        runCatching { context.startActivity(intent) }
+                    },
+                    testTag = "open_app_info_battery_button"
                 )
             }
         }
@@ -602,4 +745,9 @@ private fun formatUptime(totalSec: Long): String {
     val s = totalSec % 60
     return if (h > 0) String.format(Locale.US, "%dh %02dm %02ds", h, m, s)
     else String.format(Locale.US, "%02dm %02ds", m, s)
+}
+
+private fun formatBootTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return "Never triggered"
+    return SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(timestampMs))
 }

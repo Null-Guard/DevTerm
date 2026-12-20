@@ -9,7 +9,8 @@ import com.example.backend.DebianImageDownloader
 import com.example.backend.DebianWorkspaceManager
 import com.example.backend.ImageDownloadProgress
 import com.example.backend.ImageStage
-import com.example.backend.LocalShellBackend
+import com.example.backend.ProotDebianBackend
+import com.example.backend.ProotRuntimeStatus
 import com.example.backend.RootfsExtractor
 import com.example.backend.SafBridgeResolver
 import com.example.backend.StorageSnapshot
@@ -109,7 +110,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
-    private val backends = linkedMapOf<String, LocalShellBackend>()
+    private val _prootStatus = MutableStateFlow(ProotDebianBackend.inspectRuntime(appContext))
+    val prootStatus: StateFlow<ProotRuntimeStatus> = _prootStatus.asStateFlow()
+
+    private val backends = linkedMapOf<String, ProotDebianBackend>()
     private val pendingBuffers = mutableMapOf<String, StringBuilder>()
     private var downloadJob: Job? = null
     private var nextTabIndex = 2
@@ -170,6 +174,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     private fun refreshStorageStats() {
         viewModelScope.launch(Dispatchers.IO) {
             _storageSnapshot.value = workspace.readStorageSnapshot()
+            _prootStatus.value = ProotDebianBackend.inspectRuntime(appContext)
         }
     }
 
@@ -212,7 +217,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         val sessionUi = TerminalSessionUi(id = id, title = title)
         _sessions.update { it + sessionUi }
 
-        val backend = LocalShellBackend(
+        val backend = ProotDebianBackend(
             context = appContext,
             sessionLabel = title,
             bridgedFoldersProvider = { preferences.value.bridgedFolders },
@@ -321,7 +326,8 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             appContext,
             preferences.value.backgroundMode,
             _sessions.value.size,
-            preferences.value.batteryStopThreshold
+            preferences.value.batteryStopThreshold,
+            preferences.value.wakeLockEnabled
         )
     }
 
@@ -362,7 +368,8 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             appContext,
             preferences.value.backgroundMode,
             remaining.size,
-            preferences.value.batteryStopThreshold
+            preferences.value.batteryStopThreshold,
+            preferences.value.wakeLockEnabled
         )
     }
 
@@ -645,8 +652,25 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setRunStartupOnLaunch(enabled: Boolean) {
+        viewModelScope.launch { repository.setRunStartupOnLaunch(enabled) }
+    }
+
     fun setAutoStartOnBoot(enabled: Boolean) {
         viewModelScope.launch { repository.setAutoStartOnBoot(enabled) }
+    }
+
+    fun setWakeLockEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setWakeLockEnabled(enabled) }
+        if (serviceStatus.value.isRunning) {
+            DebianBackgroundService.updateMeta(
+                appContext,
+                preferences.value.backgroundMode,
+                _sessions.value.size.coerceAtLeast(1),
+                preferences.value.batteryStopThreshold,
+                enabled
+            )
+        }
     }
 
     fun setBackgroundMode(mode: BackgroundMode) {
@@ -657,8 +681,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             DebianBackgroundService.updateMeta(
                 appContext,
                 mode,
-                _sessions.value.size,
-                preferences.value.batteryStopThreshold
+                _sessions.value.size.coerceAtLeast(1),
+                preferences.value.batteryStopThreshold,
+                preferences.value.wakeLockEnabled
             )
         }
     }
@@ -669,8 +694,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         DebianBackgroundService.updateMeta(
             appContext,
             preferences.value.backgroundMode,
-            _sessions.value.size,
-            clamped
+            _sessions.value.size.coerceAtLeast(1),
+            clamped,
+            preferences.value.wakeLockEnabled
         )
     }
 
@@ -684,7 +710,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             appContext,
             mode,
             _sessions.value.size.coerceAtLeast(1),
-            prefs.batteryStopThreshold
+            prefs.batteryStopThreshold,
+            prefs.wakeLockEnabled,
+            prefs.runStartupOnLaunch
         )
     }
 

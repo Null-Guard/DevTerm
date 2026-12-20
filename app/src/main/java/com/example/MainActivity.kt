@@ -140,6 +140,7 @@ fun DebTermApp(
     val folderItemCounts by viewModel.folderItemCounts.collectAsStateWithLifecycle()
     val isUiForeground by viewModel.isUiInForeground.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val prootStatus by viewModel.prootStatus.collectAsStateWithLifecycle()
 
     val termTheme = TerminalColorTheme.fromId(prefs.terminalThemeId)
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -301,13 +302,19 @@ fun DebTermApp(
 
                             AppDestination.BACKGROUND -> BackgroundStartupScreen(
                                 serviceStatus = serviceStatus,
+                                prootStatus = prootStatus,
                                 activeSessionCount = sessions.size,
                                 backgroundMode = prefs.backgroundMode,
                                 batteryThreshold = prefs.batteryStopThreshold,
+                                wakeLockEnabled = prefs.wakeLockEnabled,
+                                runStartupOnLaunch = prefs.runStartupOnLaunch,
                                 autoStartOnBoot = prefs.autoStartOnBoot,
+                                lastBootTriggerMs = prefs.lastBootTriggerMs,
                                 startupScript = prefs.startupScript,
                                 onSelectMode = viewModel::setBackgroundMode,
                                 onBatteryThresholdChange = viewModel::setBatteryStopThreshold,
+                                onToggleWakeLock = viewModel::setWakeLockEnabled,
+                                onToggleRunStartupOnLaunch = viewModel::setRunStartupOnLaunch,
                                 onToggleAutoStart = viewModel::setAutoStartOnBoot,
                                 onSaveStartupScript = viewModel::setStartupScript,
                                 onStartServer = viewModel::startBackgroundServer,
@@ -324,10 +331,13 @@ fun DebTermApp(
                                 fontSizeSp = prefs.fontSizeSp,
                                 cursorStyle = prefs.cursorStyle,
                                 showExtraKeys = prefs.showExtraKeys,
+                                prootStatus = prootStatus,
+                                runStartupOnLaunch = prefs.runStartupOnLaunch,
                                 onSelectTheme = viewModel::setTerminalTheme,
                                 onFontSizeChange = viewModel::setFontSize,
                                 onSelectCursorStyle = viewModel::setCursorStyle,
                                 onToggleExtraKeys = viewModel::setShowExtraKeys,
+                                onToggleRunStartupOnLaunch = viewModel::setRunStartupOnLaunch,
                                 onNavigate = viewModel::navigateTo,
                                 onBackClick = { viewModel.navigateTo(AppDestination.TERMINAL) }
                             )
@@ -483,7 +493,7 @@ private fun DebTermDrawerSheet(
                         color = TextPrimary
                     )
                     Text(
-                        text = "Debian 12 · arm64",
+                        text = "Debian 13 · arm64",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         color = TextMuted
                     )

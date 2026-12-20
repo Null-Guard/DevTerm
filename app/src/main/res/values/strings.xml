@@ -1,9 +1,10 @@
 <resources>
     <string name="app_name">DebTerm</string>
-    <string name="notification_channel_name">Debian Background Server</string>
-    <string name="notification_channel_desc">Keeps your Debian environment running in the background.</string>
-    <string name="notification_title">Debian Server Running</string>
-    <string name="notification_text">Debian Server Running · Tap to open</string>
-    <string name="notification_action_stop">Stop Server</string>
-    <string name="foreground_service_special_use_explanation">Runs a user-initiated local Linux terminal server session persistently in the background when Keep Alive or Eco Mode is enabled.</string>
+    <string name="notification_channel_name">Debian 13 Background Server</string>
+    <string name="notification_channel_desc">Keeps your Debian 13 (trixie) environment running in the background.</string>
+    <string name="notification_title">DebTerm · Debian 13 running</string>
+    <string name="notification_text">Background service active · Tap Open to attach</string>
+    <string name="notification_action_open">Open</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="foreground_service_special_use_explanation">Runs a user-initiated local Debian 13 Linux terminal server session persistently in the background when Keep Alive or Eco Mode is enabled.</string>
 </resources>

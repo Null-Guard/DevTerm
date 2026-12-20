@@ -37,7 +37,10 @@ class DebTermPreferencesRepository(private val context: Context) {
         val IMAGE_SIZE_BYTES = longPreferencesKey("image_size_bytes")
         val IMAGE_STORAGE_PATH = stringPreferencesKey("image_storage_path")
         val STARTUP_SCRIPT = stringPreferencesKey("startup_script")
+        val RUN_STARTUP_ON_LAUNCH = booleanPreferencesKey("run_startup_on_launch")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
+        val WAKE_LOCK_ENABLED = booleanPreferencesKey("wake_lock_enabled")
+        val LAST_BOOT_TRIGGER_MS = longPreferencesKey("last_boot_trigger_ms")
         val BACKGROUND_MODE = stringPreferencesKey("background_mode")
         val BATTERY_STOP_THRESHOLD = intPreferencesKey("battery_stop_threshold")
         val ONBOARDING_DISMISSED = booleanPreferencesKey("onboarding_dismissed")
@@ -50,7 +53,7 @@ class DebTermPreferencesRepository(private val context: Context) {
         val stageStr = prefs[Keys.IMAGE_STAGE] ?: ImageStage.NOT_INSTALLED.name
         val stage = runCatching { ImageStage.valueOf(stageStr) }.getOrDefault(ImageStage.NOT_INSTALLED)
 
-        val rawSavedUrl = prefs[Keys.IMAGE_URL] ?: DEFAULT_BOOKWORM_URL
+        val rawSavedUrl = prefs[Keys.IMAGE_URL] ?: DEFAULT_TRIXIE_URL
         val isLegacyPlaceholder = rawSavedUrl.contains("deb.example.org")
         val savedPath = prefs[Keys.IMAGE_STORAGE_PATH] ?: ""
         val isRealFileOnDisk = workspace.isRealImageInstalled(savedPath)
@@ -72,15 +75,18 @@ class DebTermPreferencesRepository(private val context: Context) {
             bridgedFolders = folders,
             imageMetadata = DebianImageMetadata(
                 stage = resolvedSavedStage,
-                version = prefs[Keys.IMAGE_VERSION] ?: "Debian 12 (Bookworm) arm64",
-                url = if (isLegacyPlaceholder) DEFAULT_BOOKWORM_URL else rawSavedUrl,
+                version = prefs[Keys.IMAGE_VERSION] ?: "Debian 13 (Trixie) arm64",
+                url = if (isLegacyPlaceholder) DEFAULT_TRIXIE_URL else rawSavedUrl,
                 expectedSha256 = prefs[Keys.IMAGE_EXPECTED_SHA] ?: "",
                 verifiedSha256 = if (isRealFileOnDisk) (prefs[Keys.IMAGE_VERIFIED_SHA] ?: "") else "",
                 compressedSizeBytes = if (isRealFileOnDisk) (prefs[Keys.IMAGE_SIZE_BYTES] ?: 0L) else 0L,
                 storagePath = if (isRealFileOnDisk) savedPath else ""
             ),
             startupScript = prefs[Keys.STARTUP_SCRIPT] ?: DebianWorkspaceManager.DEFAULT_STARTUP_SCRIPT,
+            runStartupOnLaunch = prefs[Keys.RUN_STARTUP_ON_LAUNCH] ?: true,
             autoStartOnBoot = prefs[Keys.AUTO_START_ON_BOOT] ?: false,
+            wakeLockEnabled = prefs[Keys.WAKE_LOCK_ENABLED] ?: false,
+            lastBootTriggerMs = prefs[Keys.LAST_BOOT_TRIGGER_MS] ?: 0L,
             backgroundMode = BackgroundMode.fromId(prefs[Keys.BACKGROUND_MODE] ?: "keep_alive"),
             batteryStopThreshold = (prefs[Keys.BATTERY_STOP_THRESHOLD] ?: 15).coerceIn(5, 50),
             onboardingChecklistDismissed = prefs[Keys.ONBOARDING_DISMISSED] ?: false,
@@ -155,8 +161,20 @@ class DebTermPreferencesRepository(private val context: Context) {
         context.debTermDataStore.edit { it[Keys.STARTUP_SCRIPT] = script }
     }
 
+    suspend fun setRunStartupOnLaunch(enabled: Boolean) {
+        context.debTermDataStore.edit { it[Keys.RUN_STARTUP_ON_LAUNCH] = enabled }
+    }
+
     suspend fun setAutoStartOnBoot(enabled: Boolean) {
         context.debTermDataStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
+    }
+
+    suspend fun setWakeLockEnabled(enabled: Boolean) {
+        context.debTermDataStore.edit { it[Keys.WAKE_LOCK_ENABLED] = enabled }
+    }
+
+    suspend fun recordBootTrigger(timestampMs: Long = System.currentTimeMillis()) {
+        context.debTermDataStore.edit { it[Keys.LAST_BOOT_TRIGGER_MS] = timestampMs }
     }
 
     suspend fun setBackgroundMode(mode: BackgroundMode) {

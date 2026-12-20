@@ -63,7 +63,7 @@ class DebianImageDownloader(
 
     /**
      * Resolves official Linux Containers directory URLs (e.g.
-     * https://images.linuxcontainers.org/images/debian/bookworm/arm64/default/)
+     * https://images.linuxcontainers.org/images/debian/trixie/arm64/default/)
      * to the latest live rootfs.tar.xz build and its published SHA256SUMS file.
      */
     private fun resolveDownloadTarget(rawUrl: String): ResolvedTarget {

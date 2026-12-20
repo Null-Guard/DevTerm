@@ -43,12 +43,14 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.backend.ProotRuntimeStatus
 import com.example.data.CursorStyle
 import com.example.ui.AppDestination
 import com.example.ui.background.BatteryOnboardingChecklistCard
 import com.example.ui.components.DebTermSectionCard
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.SectionEyebrow
+import com.example.ui.components.ServicesAndDaemonsCard
 import com.example.ui.components.SubScreenHeader
 import com.example.ui.theme.HairlineBorder
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -67,10 +69,13 @@ fun SettingsScreen(
     fontSizeSp: Float,
     cursorStyle: CursorStyle,
     showExtraKeys: Boolean,
+    prootStatus: ProotRuntimeStatus,
+    runStartupOnLaunch: Boolean,
     onSelectTheme: (String) -> Unit,
     onFontSizeChange: (Float) -> Unit,
     onSelectCursorStyle: (CursorStyle) -> Unit,
     onToggleExtraKeys: (Boolean) -> Unit,
+    onToggleRunStartupOnLaunch: (Boolean) -> Unit,
     onNavigate: (AppDestination) -> Unit,
     onBackClick: () -> Unit
 ) {
@@ -110,12 +115,19 @@ fun SettingsScreen(
                     onToggleExtraKeys = onToggleExtraKeys
                 )
 
+                SectionEyebrow("Services & Daemons")
+                ServicesAndDaemonsCard(
+                    prootStatus = prootStatus,
+                    runStartupOnLaunch = runStartupOnLaunch,
+                    onToggleRunStartupOnLaunch = onToggleRunStartupOnLaunch
+                )
+
                 SectionEyebrow("Environment Modules")
                 DebTermSectionCard {
                     SettingsNavRow(
                         icon = Icons.Outlined.CloudDownload,
-                        title = "Debian Image Manager",
-                        subtitle = "External arm64 URL, SHA-256 verification & demo sandbox",
+                        title = "Debian 13 Image Manager",
+                        subtitle = "Official trixie arm64 rootfs URL & SHA-256 verification",
                         onClick = { onNavigate(AppDestination.IMAGES) }
                     )
                     HairlineDivider()
@@ -129,7 +141,7 @@ fun SettingsScreen(
                     SettingsNavRow(
                         icon = Icons.Outlined.PowerSettingsNew,
                         title = "Always-On Background & Startup",
-                        subtitle = "Keep Alive / Eco Mode, battery cutoff & ~/.startup.sh",
+                        subtitle = "Keep Alive / Eco Mode, WakeLock, boot trigger & ~/.startup.sh",
                         onClick = { onNavigate(AppDestination.BACKGROUND) }
                     )
                 }

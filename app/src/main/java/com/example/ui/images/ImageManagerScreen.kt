@@ -77,16 +77,16 @@ private data class ImagePreset(val label: String, val version: String, val url: 
 
 private val PRESETS = listOf(
     ImagePreset(
-        label = "Bookworm Minimal",
-        version = "Debian 12 arm64",
-        url = "https://images.linuxcontainers.org/images/debian/bookworm/arm64/default/",
-        sizeLabel = "~82 MB"
-    ),
-    ImagePreset(
         label = "Trixie Minimal",
         version = "Debian 13 arm64",
         url = "https://images.linuxcontainers.org/images/debian/trixie/arm64/default/",
         sizeLabel = "~94 MB"
+    ),
+    ImagePreset(
+        label = "Bookworm Minimal",
+        version = "Debian 12 arm64",
+        url = "https://images.linuxcontainers.org/images/debian/bookworm/arm64/default/",
+        sizeLabel = "~82 MB"
     )
 )
 

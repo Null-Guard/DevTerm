@@ -458,9 +458,12 @@ class DebianAptClient(
         }
         if (sourcesListFile.exists()) {
             val src = sourcesListFile.readText()
-            if (src.contains("trixie", ignoreCase = true)) return "trixie"
+            when {
+                src.contains("trixie", ignoreCase = true) -> return "trixie"
+                src.contains("bookworm", ignoreCase = true) -> return "bookworm"
+            }
         }
-        return "bookworm"
+        return "trixie"
     }
 
     private fun findAllPackageIndexFiles(): List<PackageIndexFile> =
