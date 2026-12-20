@@ -84,6 +84,8 @@ fun SettingsScreen(
     onStartDownload: (url: String, sha256: String) -> Unit,
     onImportArchive: (uri: Uri, displayName: String, sha256: String) -> Unit,
     onSelectRootfsFolder: (treeUri: Uri) -> Unit,
+    onReextractRootfs: () -> Unit,
+    onRefreshDiagnostics: () -> Unit,
     onPauseDownload: () -> Unit,
     onDeleteRootfs: () -> Unit,
     onNavigate: (AppDestination) -> Unit,
@@ -130,9 +132,12 @@ fun SettingsScreen(
                     metadata = rootfsMetadata,
                     progress = downloadProgress,
                     storageSnapshot = storageSnapshot,
+                    prootStatus = prootStatus,
                     onStartDownload = onStartDownload,
                     onImportArchive = onImportArchive,
                     onSelectRootfsFolder = onSelectRootfsFolder,
+                    onReextractRootfs = onReextractRootfs,
+                    onRefreshDiagnostics = onRefreshDiagnostics,
                     onPauseDownload = onPauseDownload,
                     onDeleteRootfs = onDeleteRootfs
                 )

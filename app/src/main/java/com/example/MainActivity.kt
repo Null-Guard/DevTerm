@@ -327,6 +327,8 @@ fun DebTermApp(
                                 onStartDownload = viewModel::startImageDownload,
                                 onImportArchive = viewModel::importRootfsArchive,
                                 onSelectRootfsFolder = viewModel::selectExistingRootfsFolder,
+                                onReextractRootfs = viewModel::reextractRootfs,
+                                onRefreshDiagnostics = viewModel::refreshRootfsDiagnostics,
                                 onPauseDownload = viewModel::pauseImageDownload,
                                 onDeleteRootfs = viewModel::deleteImage,
                                 onNavigate = viewModel::navigateTo,

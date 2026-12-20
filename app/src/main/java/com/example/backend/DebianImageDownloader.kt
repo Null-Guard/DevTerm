@@ -36,7 +36,8 @@ data class ResolvedImageResult(
     val file: File,
     val resolvedUrl: String,
     val versionLabel: String,
-    val sha256: String
+    val sha256: String,
+    val extractionSummary: ExtractionSummary? = null
 )
 
 private data class ResolvedTarget(
@@ -278,7 +279,12 @@ class DebianImageDownloader(
                         computedSha256 = digest
                     )
                 )
-                extractor.extractRealRootfs(targetFile, digest)
+                val extractResult = extractor.extractRealRootfs(targetFile, digest)
+                val summary = extractResult.getOrElse { err ->
+                    return@withContext Result.failure(
+                        IllegalStateException("Rootfs extraction failed: ${err.message}", err)
+                    )
+                }
 
                 onProgress(
                     ImageDownloadProgress(
@@ -294,7 +300,8 @@ class DebianImageDownloader(
                         file = targetFile,
                         resolvedUrl = target.tarballUrl,
                         versionLabel = target.versionLabel,
-                        sha256 = digest
+                        sha256 = digest,
+                        extractionSummary = summary
                     )
                 )
             }
@@ -403,7 +410,12 @@ class DebianImageDownloader(
                 sha256 = digest,
                 startupScript = startupScript
             )
-            RootfsExtractor(workspace).extractRealRootfs(targetFile, digest)
+            val extractResult = RootfsExtractor(workspace).extractRealRootfs(targetFile, digest)
+            val summary = extractResult.getOrElse { err ->
+                return@withContext Result.failure(
+                    IllegalStateException("Rootfs extraction failed: ${err.message}", err)
+                )
+            }
 
             onProgress(
                 ImageDownloadProgress(
@@ -419,7 +431,8 @@ class DebianImageDownloader(
                     file = targetFile,
                     resolvedUrl = "local://$safeName",
                     versionLabel = versionLabel,
-                    sha256 = digest
+                    sha256 = digest,
+                    extractionSummary = summary
                 )
             )
         } catch (t: Throwable) {

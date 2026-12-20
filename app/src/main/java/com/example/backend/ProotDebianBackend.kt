@@ -344,7 +344,7 @@ class ProotDebianBackend(
             val loaderExec = loaderExists && loaderFile.canExecute()
 
             val workspaceRoot = resolveActiveRootDir(context, customRootfsPath)
-            val hasFullRootfs = File(workspaceRoot, "bin/sh").exists() || File(workspaceRoot, "usr/bin/env").exists()
+            val hasFullRootfs = RootfsExtractor.hasExecutableRootfs(workspaceRoot)
             val isActive = prootExists && prootExec && loaderExists && hasFullRootfs
 
             val filesListText = if (nativeDirFiles.isEmpty()) "(none)" else nativeDirFiles.joinToString(", ")
@@ -353,7 +353,8 @@ class ProotDebianBackend(
                 appendLine("$PROOT_LIB_NAME: exists=$prootExists, executable=$prootExec, size=${if (prootFile.exists()) prootFile.length() else 0}")
                 appendLine("$PROOT_LOADER_NAME: exists=$loaderExists, executable=$loaderExec, size=${if (loaderFile.exists()) loaderFile.length() else 0}")
                 appendLine("files in nativeLibraryDir: $filesListText")
-                append("rootfs: ${workspaceRoot.absolutePath} (executable=$hasFullRootfs)")
+                appendLine("rootfs: ${workspaceRoot.absolutePath} (executable=$hasFullRootfs)")
+                append(RootfsExtractor.buildRootfsDiagnostics(workspaceRoot))
             }
 
             val badge = when {

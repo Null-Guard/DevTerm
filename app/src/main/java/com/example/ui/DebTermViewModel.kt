@@ -145,7 +145,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             initSessions(initialPrefs.savedTabs, initialPrefs.activeTabId)
             _currentDestination.value = AppDestination.TERMINAL
 
-            if (installed && !extractor.isExtracted()) {
+            if (installed && !extractor.isFullRootfsExtracted()) {
                 ensureRootfsExtractedAsync(
                     File(initialPrefs.imageMetadata.storagePath),
                     initialPrefs.imageMetadata.verifiedSha256
@@ -160,20 +160,80 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     private fun ensureRootfsExtractedAsync(archiveFile: File, sha256: String) {
         viewModelScope.launch {
+            val activeBackend = backends[_activeTabId.value]
+            activeBackend?.emitSystemNotice(
+                "\u001B[36m[rootfs]\u001B[0m Extracting full Debian 13 tree (symlinks + permissions) from ${archiveFile.name}…"
+            )
+            _downloadProgress.value = _downloadProgress.value.copy(
+                stage = ImageStage.VERIFYING_SHA256,
+                progress = 1f
+            )
             val result = extractor.extractRealRootfs(archiveFile, sha256)
             result.onSuccess { summary ->
-                val activeBackend = backends[_activeTabId.value]
-                activeBackend?.emitSystemNotice(
-                    "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} real Debian files (/etc, var/lib/dpkg/status). Try: apt update, dpkg -l, cat /etc/os-release"
+                _downloadProgress.value = ImageDownloadProgress(
+                    stage = ImageStage.READY,
+                    progress = 1f,
+                    downloadedBytes = archiveFile.length(),
+                    totalBytes = archiveFile.length(),
+                    computedSha256 = sha256
                 )
                 refreshStorageStats()
+                val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
+                val warnText = if (summary.skippedErrors > 0) {
+                    " (${summary.skippedErrors} warnings: ${summary.firstErrors.take(2).joinToString("; ")})"
+                } else ""
+                backends[_activeTabId.value]?.emitSystemNotice(
+                    "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks$warnText.\n\u001B[2m$diag\u001B[0m"
+                )
+                _statusMessage.value = "Full rootfs extracted (${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks)"
+                autoLaunchProotIfReady()
             }.onFailure { err ->
-                val activeBackend = backends[_activeTabId.value]
-                activeBackend?.emitSystemNotice(
+                _downloadProgress.value = _downloadProgress.value.copy(
+                    stage = ImageStage.ERROR,
+                    errorMessage = "Extraction failed: ${err.message}"
+                )
+                backends[_activeTabId.value]?.emitSystemNotice(
                     "\u001B[31m[rootfs]\u001B[0m Extraction warning: ${err.message}"
                 )
             }
         }
+    }
+
+    private suspend fun autoLaunchProotIfReady() {
+        val status = withContext(Dispatchers.IO) {
+            ProotDebianBackend.inspectRuntime(appContext, preferences.value.imageMetadata.customRootfsPath)
+        }
+        _prootStatus.value = status
+        if (!status.isActive) return
+
+        val activeId = _activeTabId.value
+        val existing = backends[activeId]
+        if (existing != null && existing.isUsingProot) return
+
+        val title = _sessions.value.firstOrNull { it.id == activeId }?.title ?: "debian-1"
+        existing?.close()
+        backends.remove(activeId)
+        pendingBuffers.remove(activeId)
+
+        val newBackend = createRawBackend(activeId, title)
+        backends[activeId] = newBackend
+        newBackend.connect()
+        _statusMessage.value = "Debian 13 · PRoot launched"
+    }
+
+    fun reextractRootfs() {
+        val meta = preferences.value.imageMetadata
+        val archiveFile = File(meta.storagePath)
+        if (!archiveFile.exists() || archiveFile.length() == 0L) {
+            _statusMessage.value = "No verified .tar.xz archive found on disk"
+            return
+        }
+        ensureRootfsExtractedAsync(archiveFile, meta.verifiedSha256)
+        _statusMessage.value = "Re-extracting full Debian 13 rootfs…"
+    }
+
+    fun refreshRootfsDiagnostics() {
+        refreshStorageStats()
     }
 
     private fun refreshStorageStats() {
@@ -225,6 +285,15 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         val sessionUi = TerminalSessionUi(id = id, title = title)
         _sessions.update { it + sessionUi }
 
+        val backend = createRawBackend(id, title)
+        backends[id] = backend
+
+        viewModelScope.launch {
+            backend.connect()
+        }
+    }
+
+    private fun createRawBackend(id: String, title: String): ProotDebianBackend {
         val backend = ProotDebianBackend(
             context = appContext,
             sessionLabel = title,
@@ -247,7 +316,6 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         )
-        backends[id] = backend
 
         viewModelScope.launch {
             backend.outputFlow.collect { bytes ->
@@ -268,10 +336,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
-
-        viewModelScope.launch {
-            backend.connect()
-        }
+        return backend
     }
 
     private fun appendOutputToUi(id: String, text: String) {
@@ -559,6 +624,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveImageMetadata(readyMeta, markSetupComplete = true)
                 _isImageInstalled.value = true
                 refreshStorageStats()
+                resolved.extractionSummary?.let { summary ->
+                    val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
+                    backends[_activeTabId.value]?.emitSystemNotice(
+                        "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks.\n\u001B[2m$diag\u001B[0m"
+                    )
+                }
+                autoLaunchProotIfReady()
                 _statusMessage.value = "${resolved.versionLabel} verified and ready"
             }.onFailure { err ->
                 val message = err.message ?: "Download failed"
@@ -604,6 +676,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveImageMetadata(readyMeta, markSetupComplete = true)
                 _isImageInstalled.value = true
                 refreshStorageStats()
+                resolved.extractionSummary?.let { summary ->
+                    val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
+                    backends[_activeTabId.value]?.emitSystemNotice(
+                        "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks.\n\u001B[2m$diag\u001B[0m"
+                    )
+                }
+                autoLaunchProotIfReady()
                 _statusMessage.value = "Imported ${resolved.file.name}"
             }.onFailure { err ->
                 _downloadProgress.value = ImageDownloadProgress(

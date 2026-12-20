@@ -18,11 +18,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Unarchive
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.backend.ImageDownloadProgress
 import com.example.backend.ImageStage
+import com.example.backend.ProotRuntimeStatus
 import com.example.backend.StorageSnapshot
 import com.example.data.DebianImageMetadata
 import com.example.data.DebTermPreferencesRepository
@@ -68,9 +71,12 @@ fun DebianRootfsCard(
     metadata: DebianImageMetadata,
     progress: ImageDownloadProgress,
     storageSnapshot: StorageSnapshot,
+    prootStatus: ProotRuntimeStatus,
     onStartDownload: (url: String, sha256: String) -> Unit,
     onImportArchive: (uri: Uri, displayName: String, sha256: String) -> Unit,
     onSelectRootfsFolder: (treeUri: Uri) -> Unit,
+    onReextractRootfs: () -> Unit,
+    onRefreshDiagnostics: () -> Unit,
     onPauseDownload: () -> Unit,
     onDeleteRootfs: () -> Unit
 ) {
@@ -80,6 +86,7 @@ fun DebianRootfsCard(
         mutableStateOf(metadata.url.ifBlank { DebTermPreferencesRepository.DEFAULT_TRIXIE_URL })
     }
     var shaInput by remember(metadata.expectedSha256) { mutableStateOf(metadata.expectedSha256) }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     val archivePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -316,6 +323,24 @@ fun DebianRootfsCard(
                         testTag = "select_rootfs_folder_button"
                     )
                     if (effectiveStage == ImageStage.READY || hasCustomFolder) {
+                        if (metadata.storagePath.isNotBlank()) {
+                            CompactActionButton(
+                                label = "Re-extract",
+                                icon = Icons.Outlined.Unarchive,
+                                filled = !prootStatus.isFullRootfsPresent,
+                                onClick = onReextractRootfs,
+                                testTag = "reextract_rootfs_button"
+                            )
+                        }
+                        CompactActionButton(
+                            label = "Check Rootfs",
+                            icon = Icons.Outlined.BugReport,
+                            onClick = {
+                                onRefreshDiagnostics()
+                                showDiagnostics = true
+                            },
+                            testTag = "check_rootfs_button"
+                        )
                         CompactActionButton(
                             label = "Remove",
                             icon = Icons.Outlined.DeleteOutline,
@@ -326,6 +351,24 @@ fun DebianRootfsCard(
                     }
                 }
             }
+        }
+
+        if (showDiagnostics || (effectiveStage == ImageStage.READY && !prootStatus.isFullRootfsPresent)) {
+            Text(
+                text = prootStatus.diagnosticReport,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp
+                ),
+                color = if (prootStatus.isFullRootfsPresent) TextSecondary else StatusWarning,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(SurfaceElevated2)
+                    .border(1.dp, HairlineBorder, RoundedCornerShape(7.dp))
+                    .padding(10.dp)
+                    .testTag("rootfs_diagnostics_text")
+            )
         }
     }
 }
