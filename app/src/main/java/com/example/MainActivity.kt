@@ -1,5 +1,6 @@
 package com.example
 
+import android.app.Activity
 import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -53,6 +55,7 @@ import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -137,6 +140,7 @@ fun DebTermApp(
     val isUiForeground by viewModel.isUiInForeground.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val prootStatus by viewModel.prootStatus.collectAsStateWithLifecycle()
+    val showExitConfirmDialog by viewModel.showExitConfirmDialog.collectAsStateWithLifecycle()
 
     val termTheme = TerminalColorTheme.fromId(prefs.terminalThemeId)
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -431,6 +435,45 @@ fun DebTermApp(
                     )
                 }
             }
+        }
+        if (showExitConfirmDialog) {
+            AlertDialog(
+                onDismissRequest = viewModel::dismissExitDialog,
+                containerColor = SurfaceElevated2,
+                title = {
+                    Text(
+                        text = "Exit DebTerm?",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Close the terminal session and exit the app?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            viewModel.dismissExitDialog()
+                            (context as? Activity)?.finish()
+                        },
+                        modifier = Modifier.testTag("confirm_exit_button")
+                    ) {
+                        Text("Exit", color = termTheme.ansiRed, fontSize = 12.sp)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = viewModel::dismissExitDialog,
+                        modifier = Modifier.testTag("cancel_exit_button")
+                    ) {
+                        Text("Cancel", color = TextMuted, fontSize = 12.sp)
+                    }
+                }
+            )
         }
     }
 }

@@ -17,6 +17,8 @@ import com.example.backend.ProotRuntimeStatus
 import com.example.backend.RootfsExtractor
 import com.example.backend.SafBridgeResolver
 import com.example.backend.StorageSnapshot
+import com.example.ui.terminal.TerminalScreenBuffer
+import com.example.ui.terminal.TerminalScreenSnapshot
 import com.example.data.AppPreferencesState
 import com.example.data.BackgroundMode
 import com.example.data.BridgedFolder
@@ -38,6 +40,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 enum class AppDestination(val route: String, val label: String) {
     TERMINAL("terminal", "Terminal"),
@@ -49,9 +53,10 @@ enum class AppDestination(val route: String, val label: String) {
 data class TerminalSessionUi(
     val id: String,
     val title: String,
-    val outputRaw: String = "",
+    val screenSnapshot: TerminalScreenSnapshot = TerminalScreenSnapshot(),
     val promptText: String = "~ $",
     val cwd: String = "~",
+    val isRoot: Boolean = false,
     val hasRunningJob: Boolean = false,
     val runningJobLabel: String? = null
 )
@@ -115,9 +120,14 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     private val _prootStatus = MutableStateFlow(ProotDebianBackend.inspectRuntime(appContext))
     val prootStatus: StateFlow<ProotRuntimeStatus> = _prootStatus.asStateFlow()
 
+    private val _showExitConfirmDialog = MutableStateFlow(false)
+    val showExitConfirmDialog: StateFlow<Boolean> = _showExitConfirmDialog.asStateFlow()
+
     private val backends = linkedMapOf<String, ProotDebianBackend>()
-    private val pendingBuffers = mutableMapOf<String, StringBuilder>()
-    private val cachedTabHistories = mutableMapOf<String, List<String>>()
+    private val outputJobs = ConcurrentHashMap<String, Job>()
+    private val screenBuffers = ConcurrentHashMap<String, TerminalScreenBuffer>()
+    private val dirtyBufferIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    private val cachedTabHistories = ConcurrentHashMap<String, List<String>>()
     private var downloadJob: Job? = null
     private var nextTabIndex = 2
     private var initialized = false
@@ -218,9 +228,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         if (existing != null && existing.isUsingProot) return
 
         val title = _sessions.value.firstOrNull { it.id == activeId }?.title ?: "debian-1"
+        outputJobs.remove(activeId)?.cancel()
         existing?.close()
         backends.remove(activeId)
-        pendingBuffers.remove(activeId)
 
         val newBackend = createRawBackend(activeId, title)
         backends[activeId] = newBackend
@@ -279,12 +289,16 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     private fun tearDownAllSessions() {
         val existing = backends.values.toList()
+        val jobs = outputJobs.values.toList()
+        outputJobs.clear()
+        jobs.forEach { it.cancel() }
         backends.clear()
-        pendingBuffers.clear()
+        screenBuffers.clear()
+        dirtyBufferIds.clear()
         _sessions.value = emptyList()
         _currentInput.value = TextFieldValue("")
-        viewModelScope.launch {
-            existing.forEach { it.close() }
+        viewModelScope.launch(Dispatchers.IO) {
+            existing.forEach { runCatching { it.close() } }
         }
     }
 
@@ -323,62 +337,62 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             onCwdChanged = { shortCwd ->
                 _sessions.update { list ->
                     list.map { s ->
-                        if (s.id == id) s.copy(cwd = shortCwd, promptText = "$shortCwd $") else s
+                        if (s.id == id) {
+                            val sigil = if (s.isRoot) "#" else "$"
+                            s.copy(cwd = shortCwd, promptText = "$shortCwd $sigil")
+                        } else s
                     }
                 }
+            },
+            onRootStateChanged = { isRoot ->
+                _sessions.update { list ->
+                    list.map { s ->
+                        if (s.id == id) {
+                            val sigil = if (isRoot) "#" else "$"
+                            s.copy(isRoot = isRoot, promptText = "${s.cwd} $sigil")
+                        } else s
+                    }
+                }
+            },
+            onRequestExitApp = {
+                _showExitConfirmDialog.value = true
             }
         )
 
-        viewModelScope.launch {
+        val screenBuffer = screenBuffers.getOrPut(id) { TerminalScreenBuffer() }
+        outputJobs.remove(id)?.cancel()
+        val job = viewModelScope.launch {
             backend.outputFlow.collect { bytes ->
                 val text = bytes.toString(Charsets.UTF_8)
-                if (text.contains("\u001B[2J")) {
-                    pendingBuffers[id]?.clear()
-                    _sessions.update { list ->
-                        list.map { s -> if (s.id == id) s.copy(outputRaw = "") else s }
-                    }
-                    return@collect
-                }
+                val snapshot = screenBuffer.append(text)
                 if (!_isUiInForeground.value) {
-                    val buf = pendingBuffers.getOrPut(id) { StringBuilder() }
-                    buf.append(text)
-                    trimBuffer(buf)
+                    dirtyBufferIds.add(id)
                 } else {
-                    appendOutputToUi(id, text)
+                    _sessions.update { list ->
+                        list.map { s ->
+                            if (s.id == id) s.copy(screenSnapshot = snapshot) else s
+                        }
+                    }
                 }
             }
         }
+        outputJobs[id] = job
         return backend
-    }
-
-    private fun appendOutputToUi(id: String, text: String) {
-        _sessions.update { list ->
-            list.map { s ->
-                if (s.id == id) {
-                    val combined = s.outputRaw + text
-                    val trimmed = if (combined.length > MAX_BUFFER_CHARS) {
-                        combined.takeLast(MAX_BUFFER_CHARS).substringAfter('\n', combined.takeLast(MAX_BUFFER_CHARS))
-                    } else combined
-                    s.copy(outputRaw = trimmed)
-                } else s
-            }
-        }
-    }
-
-    private fun trimBuffer(buf: StringBuilder) {
-        if (buf.length > MAX_BUFFER_CHARS) {
-            buf.delete(0, buf.length - MAX_BUFFER_CHARS)
-        }
     }
 
     fun onForegroundChanged(inForeground: Boolean) {
         _isUiInForeground.value = inForeground
         if (inForeground) {
-            pendingBuffers.forEach { (id, buf) ->
-                if (buf.isNotEmpty()) {
-                    val chunk = buf.toString()
-                    buf.clear()
-                    appendOutputToUi(id, chunk)
+            if (dirtyBufferIds.isNotEmpty()) {
+                val ids = dirtyBufferIds.toList()
+                dirtyBufferIds.clear()
+                _sessions.update { list ->
+                    list.map { s ->
+                        if (s.id in ids) {
+                            val snap = screenBuffers[s.id]?.snapshot() ?: s.screenSnapshot
+                            s.copy(screenSnapshot = snap)
+                        } else s
+                    }
                 }
             }
             refreshStorageStats()
@@ -394,6 +408,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearStatusMessage() {
         _statusMessage.value = null
+    }
+
+    fun dismissExitDialog() {
+        _showExitConfirmDialog.value = false
     }
 
     fun createNewTab() {
@@ -435,18 +453,20 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             }
             return
         }
+        outputJobs.remove(id)?.cancel()
         val backend = backends.remove(id)
-        pendingBuffers.remove(id)
+        screenBuffers.remove(id)
+        dirtyBufferIds.remove(id)
         cachedTabHistories.remove(id)
-        viewModelScope.launch {
-            backend?.close()
-            repository.removeTabHistory(id)
-        }
         val remaining = currentList.filterNot { it.id == id }
         _sessions.value = remaining
         if (_activeTabId.value == id) {
             _activeTabId.value = remaining.last().id
             _currentInput.value = TextFieldValue("")
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { backend?.close() }
+            runCatching { repository.removeTabHistory(id) }
         }
         persistTabs()
         DebianBackgroundService.updateMeta(
@@ -491,15 +511,27 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     private fun handleCtrlCombo(ch: Char) {
         val backend = backends[_activeTabId.value] ?: return
+        val lower = ch.lowercaseChar()
+        val isRunning = _sessions.value.firstOrNull { it.id == _activeTabId.value }?.hasRunningJob == true
         viewModelScope.launch {
-            when (ch.lowercaseChar()) {
+            when (lower) {
                 'c' -> {
                     _currentInput.value = TextFieldValue("")
                     backend.write("\u0003".toByteArray(Charsets.UTF_8))
                 }
                 'l' -> backend.write("\u000C".toByteArray(Charsets.UTF_8))
                 'd' -> backend.write("\u0004".toByteArray(Charsets.UTF_8))
-                'u' -> _currentInput.value = TextFieldValue("")
+                'u' -> {
+                    if (isRunning) {
+                        backend.write(byteArrayOf(0x15))
+                    } else {
+                        _currentInput.value = TextFieldValue("")
+                    }
+                }
+                in 'a'..'z' -> {
+                    val ctrlByte = (lower.code - 'a'.code + 1).toByte()
+                    backend.write(byteArrayOf(ctrlByte))
+                }
                 else -> insertAtCursor("^${ch.uppercaseChar()}")
             }
         }

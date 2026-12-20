@@ -58,6 +58,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +80,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
@@ -134,14 +136,22 @@ fun TerminalScreen(
 ) {
     val termTheme = LocalTerminalTheme.current
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val activeSession = sessions.firstOrNull { it.id == activeTabId } ?: sessions.firstOrNull()
     val isRunningJob = activeSession?.hasRunningJob == true
+    val isRoot = activeSession?.isRoot == true
     val scrollState = rememberScrollState()
     val focusRequester = remember { FocusRequester() }
     var renameTarget by remember { mutableStateOf<TerminalSessionUi?>(null) }
     var wasRunningJob by remember { mutableStateOf(false) }
 
-    LaunchedEffect(activeSession?.outputRaw?.length, activeTabId, isUiActive, isRunningJob) {
+    val activateTerminalInput: () -> Unit = {
+        runCatching { focusRequester.requestFocus() }
+        keyboardController?.show()
+    }
+
+    val snapshot = activeSession?.screenSnapshot ?: remember { TerminalScreenSnapshot() }
+    LaunchedEffect(snapshot.version, activeTabId, isUiActive, isRunningJob) {
         if (isUiActive) {
             scrollState.scrollTo(scrollState.maxValue)
         }
@@ -155,8 +165,8 @@ fun TerminalScreen(
         wasRunningJob = isRunningJob
     }
 
-    val parsedOutput = remember(activeSession?.outputRaw, termTheme, isUiActive) {
-        AnsiTextParser.parse(activeSession?.outputRaw.orEmpty(), termTheme)
+    val parsedOutput = remember(snapshot, termTheme, isUiActive) {
+        AnsiTextParser.renderSnapshot(snapshot, termTheme)
     }
 
     Column(
@@ -235,22 +245,39 @@ fun TerminalScreen(
                 .clickable(
                     interactionSource = null,
                     indication = null,
-                    onClick = {
-                        if (!isRunningJob) {
-                            runCatching { focusRequester.requestFocus() }
-                        }
-                    }
+                    onClick = activateTerminalInput
                 )
         ) {
+            val inlinePromptActive = isRunningJob && !snapshot.endsWithNewline && parsedOutput.isNotEmpty()
+            val lastNewlineIdx = if (inlinePromptActive) parsedOutput.text.lastIndexOf('\n') else -1
+            val tailLen = if (inlinePromptActive) parsedOutput.length - (lastNewlineIdx + 1) else 0
+            val showTailInline = inlinePromptActive && tailLen in 1..80
+
+            val historyText = when {
+                !showTailInline -> parsedOutput
+                lastNewlineIdx > 0 -> parsedOutput.subSequence(0, lastNewlineIdx)
+                else -> null
+            }
+            val inlineTailText = when {
+                !showTailInline -> null
+                lastNewlineIdx >= 0 -> parsedOutput.subSequence(lastNewlineIdx + 1, parsedOutput.length)
+                else -> parsedOutput
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(scrollState)
+                    .clickable(
+                        interactionSource = null,
+                        indication = null,
+                        onClick = activateTerminalInput
+                    )
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
-                if (parsedOutput.isNotEmpty()) {
+                if (historyText != null && historyText.isNotEmpty()) {
                     Text(
-                        text = parsedOutput,
+                        text = historyText,
                         style = TextStyle(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = fontSizeSp.sp,
@@ -263,40 +290,41 @@ fun TerminalScreen(
                     )
                 }
 
-                // Hide interactive prompt & cursor while any command is actively executing
-                if (!isRunningJob) {
-                    val lineHeightSp = (fontSizeSp * 1.42f).sp
-                    var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
-                    val cursorAlpha = if (isUiActive) {
-                        val transition = rememberInfiniteTransition(label = "cursor_blink")
-                        val a by transition.animateFloat(
-                            initialValue = 1f,
-                            targetValue = 0.12f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 560),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "cursor_alpha"
-                        )
-                        a
-                    } else {
-                        0f
-                    }
+                // Keep interactive input & blinking cursor active both when idle and while commands run;
+                // hide ONLY the debian@local:~$ prompt prefix during running commands (Termux style).
+                val lineHeightSp = (fontSizeSp * 1.42f).sp
+                var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+                val cursorAlpha = if (isUiActive) {
+                    val transition = rememberInfiniteTransition(label = "cursor_blink")
+                    val a by transition.animateFloat(
+                        initialValue = 1f,
+                        targetValue = 0.12f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 560),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "cursor_alpha"
+                    )
+                    a
+                } else {
+                    0f
+                }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 2.dp, bottom = 12.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (showTailInline) 0.dp else 2.dp, bottom = 12.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    if (!isRunningJob) {
                         Text(
-                            text = "debian@local",
+                            text = if (isRoot) "root@local" else "debian@local",
                             style = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = fontSizeSp.sp,
                                 lineHeight = lineHeightSp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = termTheme.ansiGreen
+                                color = if (isRoot) termTheme.ansiRed else termTheme.ansiGreen
                             )
                         )
                         Text(
@@ -309,7 +337,7 @@ fun TerminalScreen(
                             )
                         )
                         Text(
-                            text = (activeSession?.promptText ?: "~ $").removeSuffix(" $"),
+                            text = activeSession?.cwd ?: "~",
                             style = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = fontSizeSp.sp,
@@ -318,7 +346,7 @@ fun TerminalScreen(
                             )
                         )
                         Text(
-                            text = "$ ",
+                            text = if (isRoot) "# " else "$ ",
                             style = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = fontSizeSp.sp,
@@ -326,136 +354,145 @@ fun TerminalScreen(
                                 color = termTheme.foreground
                             )
                         )
-
-                        if (ctrlArmed || altArmed) {
-                            Row(
-                                modifier = Modifier
-                                    .padding(end = 5.dp, top = 1.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(termTheme.accent.copy(alpha = 0.2f))
-                                    .border(1.dp, termTheme.accent.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                    .padding(horizontal = 4.dp, vertical = 1.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                if (ctrlArmed) {
-                                    Text(
-                                        text = "^C",
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 9.5.sp,
-                                        color = termTheme.accent
-                                    )
-                                }
-                                if (altArmed) {
-                                    Text(
-                                        text = "M",
-                                        fontFamily = JetBrainsMonoFamily,
-                                        fontSize = 9.5.sp,
-                                        color = termTheme.accent
-                                    )
-                                }
-                            }
-                        }
-
-                        BasicTextField(
-                            value = currentInput,
-                            onValueChange = { newValue ->
-                                if (newValue.text.contains('\n')) {
-                                    onInputChange(newValue.copy(text = newValue.text.replace("\n", "")))
-                                    onSubmitInput()
-                                } else {
-                                    onInputChange(newValue)
-                                }
-                            },
-                            onTextLayout = { textLayoutResult = it },
-                            singleLine = false,
-                            maxLines = 4,
-                            textStyle = TextStyle(
+                    } else if (inlineTailText != null && inlineTailText.isNotEmpty()) {
+                        Text(
+                            text = inlineTailText,
+                            style = TextStyle(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = fontSizeSp.sp,
                                 lineHeight = lineHeightSp,
                                 color = termTheme.foreground
-                            ),
-                            cursorBrush = SolidColor(Color.Transparent),
-                            keyboardOptions = KeyboardOptions(
-                                capitalization = KeyboardCapitalization.None,
-                                autoCorrectEnabled = false,
-                                keyboardType = KeyboardType.Ascii,
-                                imeAction = ImeAction.Send
-                            ),
-                            keyboardActions = KeyboardActions(
-                                onSend = { onSubmitInput() },
-                                onDone = { onSubmitInput() }
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(focusRequester)
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type == KeyEventType.KeyDown) {
-                                        when (event.key) {
-                                            Key.DirectionUp -> {
-                                                onExtraKey("↑")
-                                                true
-                                            }
-                                            Key.DirectionDown -> {
-                                                onExtraKey("↓")
-                                                true
-                                            }
-                                            else -> false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                }
-                                .testTag("terminal_input_field"),
-                            decorationBox = { innerTextField ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .drawWithContent {
-                                            drawContent()
-                                            if (isUiActive && cursorAlpha > 0.01f) {
-                                                val offset = currentInput.selection.end
-                                                    .coerceIn(0, currentInput.text.length)
-                                                val layout = textLayoutResult
-                                                val fallbackH = (fontSizeSp * 1.25f).sp.toPx()
-                                                val rect = if (layout != null && currentInput.text.isNotEmpty()) {
-                                                    layout.getCursorRect(offset)
-                                                } else {
-                                                    val h = layout?.size?.height?.toFloat()
-                                                        ?.takeIf { it > 0f } ?: fallbackH
-                                                    Rect(0f, 0f, 0f, h)
-                                                }
-                                                val charW = (fontSizeSp * 0.60f).sp.toPx()
-                                                val drawH = (rect.bottom - rect.top).coerceAtLeast((fontSizeSp * 1.15f).sp.toPx())
-                                                val topY = rect.top + ((rect.bottom - rect.top - drawH) / 2f).coerceAtLeast(0f)
-                                                when (cursorStyle) {
-                                                    CursorStyle.BLOCK -> drawRect(
-                                                        color = termTheme.cursor.copy(alpha = cursorAlpha * 0.85f),
-                                                        topLeft = Offset(rect.left, topY),
-                                                        size = Size(charW, drawH)
-                                                    )
-                                                    CursorStyle.UNDERLINE -> drawRect(
-                                                        color = termTheme.cursor.copy(alpha = cursorAlpha),
-                                                        topLeft = Offset(rect.left, rect.bottom - 2.dp.toPx()),
-                                                        size = Size(charW, 2.dp.toPx())
-                                                    )
-                                                    CursorStyle.BAR -> drawRect(
-                                                        color = termTheme.cursor.copy(alpha = cursorAlpha),
-                                                        topLeft = Offset(rect.left, topY),
-                                                        size = Size(2.dp.toPx(), drawH)
-                                                    )
-                                                }
-                                            }
-                                        },
-                                    contentAlignment = Alignment.TopStart
-                                ) {
-                                    innerTextField()
-                                }
-                            }
+                            )
                         )
                     }
-                } else {
-                    Spacer(Modifier.height(12.dp))
+
+                    if (ctrlArmed || altArmed) {
+                        Row(
+                            modifier = Modifier
+                                .padding(end = 5.dp, top = 1.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(termTheme.accent.copy(alpha = 0.2f))
+                                .border(1.dp, termTheme.accent.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            if (ctrlArmed) {
+                                Text(
+                                    text = "^C",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.5.sp,
+                                    color = termTheme.accent
+                                )
+                            }
+                            if (altArmed) {
+                                Text(
+                                    text = "M",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.5.sp,
+                                    color = termTheme.accent
+                                )
+                            }
+                        }
+                    }
+
+                    BasicTextField(
+                        value = currentInput,
+                        onValueChange = { newValue ->
+                            if (newValue.text.contains('\n')) {
+                                onInputChange(newValue.copy(text = newValue.text.replace("\n", "")))
+                                onSubmitInput()
+                            } else {
+                                onInputChange(newValue)
+                            }
+                        },
+                        onTextLayout = { textLayoutResult = it },
+                        singleLine = false,
+                        maxLines = 4,
+                        textStyle = TextStyle(
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = lineHeightSp,
+                            color = termTheme.foreground
+                        ),
+                        cursorBrush = SolidColor(Color.Transparent),
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Ascii,
+                            imeAction = ImeAction.Send
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSend = { onSubmitInput() },
+                            onDone = { onSubmitInput() }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .focusRequester(focusRequester)
+                            .onPreviewKeyEvent { event ->
+                                if (event.type == KeyEventType.KeyDown) {
+                                    when (event.key) {
+                                        Key.DirectionUp -> {
+                                            onExtraKey("↑")
+                                            true
+                                        }
+                                        Key.DirectionDown -> {
+                                            onExtraKey("↓")
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            .testTag("terminal_input_field"),
+                        decorationBox = { innerTextField ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .drawWithContent {
+                                        drawContent()
+                                        if (isUiActive && cursorAlpha > 0.01f) {
+                                            val offset = currentInput.selection.end
+                                                .coerceIn(0, currentInput.text.length)
+                                            val layout = textLayoutResult
+                                            val fallbackH = (fontSizeSp * 1.25f).sp.toPx()
+                                            val rect = if (layout != null && currentInput.text.isNotEmpty() && layout.layoutInput.text.isNotEmpty()) {
+                                                val safeOffset = offset.coerceIn(0, layout.layoutInput.text.length)
+                                                layout.getCursorRect(safeOffset)
+                                            } else {
+                                                val h = layout?.size?.height?.toFloat()
+                                                    ?.takeIf { it > 0f } ?: fallbackH
+                                                Rect(0f, 0f, 0f, h)
+                                            }
+                                            val charW = (fontSizeSp * 0.60f).sp.toPx()
+                                            val drawH = (rect.bottom - rect.top).coerceAtLeast((fontSizeSp * 1.15f).sp.toPx())
+                                            val topY = rect.top + ((rect.bottom - rect.top - drawH) / 2f).coerceAtLeast(0f)
+                                            when (cursorStyle) {
+                                                CursorStyle.BLOCK -> drawRect(
+                                                    color = termTheme.cursor.copy(alpha = cursorAlpha * 0.85f),
+                                                    topLeft = Offset(rect.left, topY),
+                                                    size = Size(charW, drawH)
+                                                )
+                                                CursorStyle.UNDERLINE -> drawRect(
+                                                    color = termTheme.cursor.copy(alpha = cursorAlpha),
+                                                    topLeft = Offset(rect.left, rect.bottom - 2.dp.toPx()),
+                                                    size = Size(charW, 2.dp.toPx())
+                                                )
+                                                CursorStyle.BAR -> drawRect(
+                                                    color = termTheme.cursor.copy(alpha = cursorAlpha),
+                                                    topLeft = Offset(rect.left, topY),
+                                                    size = Size(2.dp.toPx(), drawH)
+                                                )
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.TopStart
+                            ) {
+                                innerTextField()
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -469,8 +506,7 @@ fun TerminalScreen(
                     when (key) {
                         "Copy" -> {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val plain = AnsiTextParser.stripAnsi(activeSession?.outputRaw.orEmpty())
-                            cm.setPrimaryClip(ClipData.newPlainText("DebTerm output", plain))
+                            cm.setPrimaryClip(ClipData.newPlainText("DebTerm output", snapshot.toPlainText()))
                         }
                         "Paste" -> {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -552,14 +588,16 @@ private fun TerminalTopTabBar(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 sessions.forEach { session ->
-                    TerminalTabChip(
-                        session = session,
-                        isActive = session.id == activeTabId,
-                        canClose = sessions.size > 1,
-                        onSelect = { onSelectTab(session.id) },
-                        onRename = { onRequestRename(session) },
-                        onClose = { onCloseTab(session.id) }
-                    )
+                    key(session.id) {
+                        TerminalTabChip(
+                            session = session,
+                            isActive = session.id == activeTabId,
+                            canClose = sessions.size > 1,
+                            onSelect = { onSelectTab(session.id) },
+                            onRename = { onRequestRename(session) },
+                            onClose = { onCloseTab(session.id) }
+                        )
+                    }
                 }
 
                 IconButton(

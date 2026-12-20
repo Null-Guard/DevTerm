@@ -4,12 +4,14 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Environment
 import android.system.Os
+import android.system.OsConstants
 import com.example.data.BridgedFolder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -60,7 +62,9 @@ class ProotDebianBackend(
     initialHistory: List<String> = emptyList(),
     private val onHistoryUpdated: (List<String>) -> Unit = {},
     private val onJobStateChanged: (Boolean, String?) -> Unit = { _, _ -> },
-    private val onCwdChanged: (String) -> Unit = {}
+    private val onCwdChanged: (String) -> Unit = {},
+    private val onRootStateChanged: (Boolean) -> Unit = {},
+    private val onRequestExitApp: () -> Unit = {}
 ) : TerminalBackend {
 
     private val workspace = DebianWorkspaceManager(context)
@@ -99,6 +103,17 @@ class ProotDebianBackend(
     private var currentCwdLabel: String = "~"
     @Volatile
     private var isCommandRunning: Boolean = false
+    @Volatile
+    private var commandSeq: Long = 0L
+    @Volatile
+    private var isPtyActive: Boolean = false
+    @Volatile
+    private var rootDepth: Int = 0
+    @Volatile
+    private var isClosed: Boolean = false
+
+    val isRoot: Boolean
+        get() = rootDepth > 0
 
     val isUsingProot: Boolean
         get() = runtimeStatus.isActive && prootProcess != null
@@ -157,7 +172,10 @@ class ProotDebianBackend(
             status = BackendStatus.CONNECTED
             currentCwdLabel = "~"
             isCommandRunning = false
+            isPtyActive = false
+            rootDepth = 0
             onCwdChanged("~")
+            onRootStateChanged(false)
             onJobStateChanged(false, null)
             emitText("\u001B[32mDebian 13 · PRoot Ready\u001B[0m\n")
 
@@ -207,25 +225,50 @@ class ProotDebianBackend(
     private suspend fun processStreamChunk(pending: StringBuilder, initialLastChar: Char): Char {
         var lastChar = initialLastChar
         while (pending.isNotEmpty()) {
-            val startIdx = pending.indexOf(DONE_MARKER_START)
+            val doneIdx = pending.indexOf(DONE_MARKER_START)
+            val ptyIdx = pending.indexOf(PTY_MARKER_START)
+            val startIdx: Int
+            val isPtyMarker: Boolean
+            when {
+                doneIdx >= 0 && (ptyIdx < 0 || doneIdx < ptyIdx) -> {
+                    startIdx = doneIdx
+                    isPtyMarker = false
+                }
+                ptyIdx >= 0 -> {
+                    startIdx = ptyIdx
+                    isPtyMarker = true
+                }
+                else -> {
+                    startIdx = -1
+                    isPtyMarker = false
+                }
+            }
+
             if (startIdx >= 0) {
+                val markerStart = if (isPtyMarker) PTY_MARKER_START else DONE_MARKER_START
                 if (startIdx > 0) {
                     val before = pending.substring(0, startIdx)
                     emitText(before)
                     lastChar = before.last()
                 }
-                val endIdx = pending.indexOf(DONE_MARKER_END, startIdx + DONE_MARKER_START.length)
+                val endIdx = pending.indexOf(DONE_MARKER_END, startIdx + markerStart.length)
                 if (endIdx < 0) {
-                    // Wait for the remainder of the sentinel sequence
                     if (startIdx > 0) pending.delete(0, startIdx)
                     return lastChar
                 }
-                val payload = pending.substring(startIdx + DONE_MARKER_START.length, endIdx)
+                val payload = pending.substring(startIdx + markerStart.length, endIdx)
                 pending.delete(0, endIdx + DONE_MARKER_END.length)
-                handleDoneSentinel(payload, lastChar)
-                lastChar = '\n'
+                if (isPtyMarker) {
+                    isPtyActive = payload.trim() == "1"
+                } else {
+                    handleDoneSentinel(payload, lastChar)
+                    lastChar = '\n'
+                }
             } else {
-                val keepLen = trailingMarkerPrefixLength(pending)
+                val keepLen = maxOf(
+                    trailingPrefixLength(pending, DONE_MARKER_START),
+                    trailingPrefixLength(pending, PTY_MARKER_START)
+                )
                 val emitLen = pending.length - keepLen
                 if (emitLen > 0) {
                     val chunk = pending.substring(0, emitLen)
@@ -239,13 +282,13 @@ class ProotDebianBackend(
         return lastChar
     }
 
-    private fun trailingMarkerPrefixLength(text: CharSequence): Int {
-        val maxCheck = minOf(text.length, DONE_MARKER_START.length - 1)
+    private fun trailingPrefixLength(text: CharSequence, marker: String): Int {
+        val maxCheck = minOf(text.length, marker.length - 1)
         for (len in maxCheck downTo 1) {
             var match = true
             val startOffset = text.length - len
             for (i in 0 until len) {
-                if (text[startOffset + i] != DONE_MARKER_START[i]) {
+                if (text[startOffset + i] != marker[i]) {
                     match = false
                     break
                 }
@@ -265,7 +308,7 @@ class ProotDebianBackend(
                 onCwdChanged(formatted)
             }
         }
-        if (lastEmittedChar != '\n' && lastEmittedChar != '\r') {
+        if (isCommandRunning && lastEmittedChar != '\n' && lastEmittedChar != '\r') {
             emitText("\n")
         }
         isCommandRunning = false
@@ -285,34 +328,154 @@ class ProotDebianBackend(
         }
         val raw = bytes.toString(Charsets.UTF_8)
         if (raw == "\u0003") {
-            runCatching {
-                prootStdin?.apply {
-                    write(bytes)
-                    flush()
+            val wasRunning = isCommandRunning
+            val activeSeq = commandSeq
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    prootStdin?.apply {
+                        write(bytes)
+                        flush()
+                    }
                 }
             }
-            emitText("^C\n")
-            isCommandRunning = false
-            onJobStateChanged(false, null)
+            if (!isPtyActive) {
+                emitText("^C\n")
+            }
+            if (wasRunning) {
+                val proc = prootProcess
+                val signaledAny = if (proc != null) {
+                    withContext(Dispatchers.IO) { interruptRunningChildren(proc) }
+                } else {
+                    false
+                }
+                if (!signaledAny && !isPtyActive) {
+                    isCommandRunning = false
+                    onJobStateChanged(false, null)
+                } else {
+                    scope.launch {
+                        delay(750)
+                        if (isCommandRunning && commandSeq == activeSeq) {
+                            isCommandRunning = false
+                            onJobStateChanged(false, null)
+                        }
+                    }
+                }
+            } else {
+                isCommandRunning = false
+                onJobStateChanged(false, null)
+            }
             return
         }
         if (raw == "\u000C") {
             emitText("\u001B[2J\u001B[H")
             return
         }
-        runCatching {
-            prootStdin?.apply {
-                write(bytes)
-                flush()
+        withContext(Dispatchers.IO) {
+            runCatching {
+                prootStdin?.apply {
+                    write(bytes)
+                    flush()
+                }
             }
         }
     }
 
+    private fun interruptRunningChildren(proc: Process): Boolean {
+        val prootPid = extractProcessPid(proc) ?: return false
+        val childrenByParent = mutableMapOf<Int, MutableList<Int>>()
+        runCatching {
+            val procDirs = File("/proc").listFiles() ?: return false
+            for (dir in procDirs) {
+                val pid = dir.name.toIntOrNull() ?: continue
+                val statText = runCatching { File(dir, "stat").readText() }.getOrNull() ?: continue
+                val closeParen = statText.lastIndexOf(')')
+                if (closeParen < 0 || closeParen + 2 >= statText.length) continue
+                val rest = statText.substring(closeParen + 2).trim().split(' ')
+                if (rest.size < 2) continue
+                val ppid = rest[1].toIntOrNull() ?: continue
+                childrenByParent.getOrPut(ppid) { mutableListOf() }.add(pid)
+            }
+        }
+
+        val directChildren = childrenByParent[prootPid].orEmpty()
+        if (directChildren.isEmpty()) return false
+
+        // Prefer signaling grandchildren+ (the running command) so bash -l stays alive
+        val targets = mutableListOf<Int>()
+        val queue = ArrayDeque<Int>()
+        for (bashCandidate in directChildren) {
+            queue.addAll(childrenByParent[bashCandidate].orEmpty())
+        }
+        while (queue.isNotEmpty()) {
+            val pid = queue.removeFirst()
+            targets.add(pid)
+            queue.addAll(childrenByParent[pid].orEmpty())
+        }
+
+        if (targets.isEmpty()) return false
+
+        var sent = false
+        for (pid in targets.asReversed()) {
+            val ok = runCatching {
+                Os.kill(pid, OsConstants.SIGINT)
+                true
+            }.getOrDefault(false)
+            if (ok) sent = true
+        }
+        return sent
+    }
+
+    private fun extractProcessPid(proc: Process): Int? {
+        val fromToString = PID_REGEX.find(proc.toString())?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (fromToString != null) return fromToString
+        return runCatching {
+            val field = proc.javaClass.getDeclaredField("pid")
+            field.isAccessible = true
+            (field.get(proc) as? Number)?.toInt()
+        }.getOrNull()
+    }
+
     suspend fun executeLine(command: String) {
+        if (isClosed) return
         val cleanCmd = command.trimEnd('\r', '\n')
+
+        // Interactive stdin forwarding while a PRoot command is actively running (e.g. [Y/n], node REPL, nano)
+        if (isUsingProot && isCommandRunning) {
+            if (!isPtyActive) {
+                emitText("$cleanCmd\n")
+            }
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    prootStdin?.apply {
+                        write("$cleanCmd\n".toByteArray(Charsets.UTF_8))
+                        flush()
+                    } != null
+                }.getOrDefault(false)
+            }
+            if (!ok) {
+                isCommandRunning = false
+                onJobStateChanged(false, null)
+            }
+            return
+        }
+
         val trimmed = cleanCmd.trim()
         if (trimmed.isNotEmpty()) {
             recordCommandHistory(trimmed)
+        }
+
+        // Handle exit consistently: leave root shell first; at default prompt ask to close app
+        if (trimmed == "exit" || trimmed == "logout") {
+            emitPromptEcho("$cleanCmd\n")
+            if (rootDepth > 0) {
+                rootDepth = (rootDepth - 1).coerceAtLeast(0)
+                if (rootDepth == 0) {
+                    onRootStateChanged(false)
+                }
+            } else {
+                onRequestExitApp()
+            }
+            return
         }
 
         if (!isUsingProot) {
@@ -320,12 +483,19 @@ class ProotDebianBackend(
             return
         }
 
-        // Echo prompt + submitted command because bash over a non-PTY pipe does not echo stdin
-        emitText("\u001B[32mdebian@local\u001B[0m:\u001B[34m$currentCwdLabel\u001B[0m$ $cleanCmd\n")
-
         if (trimmed.isEmpty()) {
+            emitPromptEcho("\n")
             return
         }
+
+        // Handle sudo su / su to enter root prompt cleanly inside PRoot (-0)
+        if (isRootShellCommand(trimmed)) {
+            emitPromptEcho("$cleanCmd\n")
+            rootDepth++
+            onRootStateChanged(true)
+            return
+        }
+
         if (trimmed == "clear") {
             emitText("\u001B[2J\u001B[H")
             isCommandRunning = false
@@ -333,26 +503,65 @@ class ProotDebianBackend(
             return
         }
 
+        // Strip leading "sudo " if /usr/bin/sudo is absent (PRoot already runs with -0 UID 0)
+        val rootDir = resolveActiveRootDir(context, customRootfsPathProvider())
+        val effectiveCmd = if (trimmed.startsWith("sudo ") && !File(rootDir, "usr/bin/sudo").exists()) {
+            cleanCmd.trimStart().removePrefix("sudo").trimStart()
+        } else {
+            cleanCmd
+        }
+
+        commandSeq++
         isCommandRunning = true
         onJobStateChanged(true, trimmed.take(24))
 
-        if (trimmed == "exit" || trimmed == "logout") {
-            write("$cleanCmd\n".toByteArray(Charsets.UTF_8))
-            return
+        if (isPtyActive) {
+            // In PTY mode, emit only the colored prompt prefix; the kernel PTY echoes the command + newline
+            emitPromptEcho("")
+            val wrote = withContext(Dispatchers.IO) {
+                runCatching {
+                    prootStdin?.apply {
+                        write("$effectiveCmd\n".toByteArray(Charsets.UTF_8))
+                        flush()
+                    } != null
+                }.getOrDefault(false)
+            }
+            if (!wrote) {
+                emitText("$effectiveCmd\n")
+                isCommandRunning = false
+                onJobStateChanged(false, null)
+            }
+        } else {
+            emitPromptEcho("$cleanCmd\n")
+            val wrapped = "$effectiveCmd\n$SENTINEL_CMD\n"
+            val wrote = withContext(Dispatchers.IO) {
+                runCatching {
+                    prootStdin?.apply {
+                        write(wrapped.toByteArray(Charsets.UTF_8))
+                        flush()
+                    } != null
+                }.getOrDefault(false)
+            }
+            if (!wrote) {
+                isCommandRunning = false
+                onJobStateChanged(false, null)
+            }
         }
+    }
 
-        val wrapped = "$cleanCmd\n$SENTINEL_CMD\n"
-        val wrote = runCatching {
-            prootStdin?.apply {
-                write(wrapped.toByteArray(Charsets.UTF_8))
-                flush()
-            } != null
-        }.getOrDefault(false)
-
-        if (!wrote) {
-            isCommandRunning = false
-            onJobStateChanged(false, null)
+    private suspend fun emitPromptEcho(suffix: String) {
+        val userPart = if (rootDepth > 0) {
+            "\u001B[31mroot@local\u001B[0m"
+        } else {
+            "\u001B[32mdebian@local\u001B[0m"
         }
+        val sigil = if (rootDepth > 0) "#" else "$"
+        emitText("$userPart:\u001B[34m$currentCwdLabel\u001B[0m$sigil $suffix")
+    }
+
+    private fun isRootShellCommand(trimmed: String): Boolean {
+        val normalized = trimmed.replace(Regex("\\s+"), " ")
+        return normalized in ROOT_SHELL_COMMANDS
     }
 
     private fun recordCommandHistory(command: String) {
@@ -408,12 +617,16 @@ class ProotDebianBackend(
     }
 
     override suspend fun close() {
+        isClosed = true
         readerJob?.cancel()
         fallbackForwardJob?.cancel()
-        prootProcess?.destroyForcibly()
+        val proc = prootProcess
         prootProcess = null
         prootStdin = null
-        fallbackBackend.close()
+        withContext(Dispatchers.IO) {
+            runCatching { proc?.destroyForcibly() }
+            runCatching { fallbackBackend.close() }
+        }
         status = BackendStatus.CLOSED
         scope.cancel()
     }
@@ -428,9 +641,16 @@ class ProotDebianBackend(
             "--link2symlink",
             "-0",
             "-r", rootDir.absolutePath,
-            "-b", "/dev",
-            "-b", "/proc",
-            "-b", "/sys"
+            "-b", "/dev"
+        )
+        if (File("/dev/pts").exists()) {
+            args.addAll(listOf("-b", "/dev/pts"))
+        }
+        args.addAll(
+            listOf(
+                "-b", "/proc",
+                "-b", "/sys"
+            )
         )
 
         val folderMappings = mapOf(
@@ -469,6 +689,13 @@ class ProotDebianBackend(
         }
 
         val shell = if (File(rootDir, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
+        val ptyLaunchScript = if (shell == "/bin/bash") {
+            "if [ -x /usr/bin/script ] && /usr/bin/script -q -e -f -c true /dev/null >/dev/null 2>&1; then " +
+                "exec /usr/bin/script -q -e -f -c 'exec /bin/bash --rcfile /tmp/.debterm_bashrc -i' /dev/null; " +
+                "else exec /bin/bash -l; fi"
+        } else {
+            "exec $shell -l"
+        }
         args.addAll(
             listOf(
                 "-w", "/root",
@@ -477,7 +704,7 @@ class ProotDebianBackend(
                 "TERM=xterm-256color",
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "LANG=C.UTF-8",
-                shell, "-l"
+                shell, "-c", ptyLaunchScript
             )
         )
         return args
@@ -493,9 +720,25 @@ class ProotDebianBackend(
         private const val PROOT_LOADER_NAME = "libproot-loader.so"
         private const val MAX_HISTORY_SIZE = 200
         private const val DONE_MARKER_START = "\u001B]999;__DEBTERM_DONE__:"
+        private const val PTY_MARKER_START = "\u001B]999;__DEBTERM_PTY__:"
         private const val DONE_MARKER_END = "\u0007"
         private const val SENTINEL_CMD =
             "__dt_ec=\$?; printf '\\033]999;__DEBTERM_DONE__:%d:%s\\007' \"\$__dt_ec\" \"\$PWD\""
+        private val PID_REGEX = Regex("""pid=(\d+)""")
+        private val ROOT_SHELL_COMMANDS = setOf(
+            "sudo su",
+            "sudo su -",
+            "sudo su root",
+            "sudo su - root",
+            "sudo -i",
+            "sudo -s",
+            "sudo bash",
+            "sudo sh",
+            "su",
+            "su -",
+            "su root",
+            "su - root"
+        )
 
         /**
          * Configures DNS (`etc/resolv.conf`), loopback (`etc/hosts`), Debian 13 APT
@@ -582,6 +825,21 @@ class ProotDebianBackend(
             runCatching {
                 Os.chmod(tmpDir.absolutePath, 0x3FF) // octal 01777
             }
+
+            // 5. /tmp/.debterm_bashrc — PTY-aware shell integration with invisible PROMPT_COMMAND sentinel
+            val bashrcContent = buildString {
+                appendLine("[ -f /etc/profile ] && . /etc/profile")
+                appendLine("[ -f \"\$HOME/.bashrc\" ] && . \"\$HOME/.bashrc\"")
+                appendLine("export TERM=xterm-256color")
+                appendLine("export LANG=C.UTF-8")
+                appendLine("export PS1=\"\"")
+                appendLine("if [ -t 0 ]; then")
+                appendLine("    stty rows 28 cols 52 2>/dev/null || true")
+                appendLine("    printf '\\033]999;__DEBTERM_PTY__:1\\007'")
+                appendLine("fi")
+                appendLine("export PROMPT_COMMAND='__dt_ec=\$?; printf \"\\033]999;__DEBTERM_DONE__:%d:%s\\007\" \"\$__dt_ec\" \"\$PWD\"'")
+            }
+            replaceFileSafely(File(tmpDir, ".debterm_bashrc"), bashrcContent)
         }
 
         private fun replaceFileSafely(target: File, content: String) {
