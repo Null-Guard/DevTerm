@@ -63,12 +63,12 @@ class LocalShellBackend(
         currentDir = workspace.homeDir
         status = BackendStatus.CONNECTED
 
-        val version = imageVersionProvider()
         val rootfsReady = extractor.isExtracted()
         val banner = buildString {
-            append("${ANSI_GREEN}$version${ANSI_RESET} ${ANSI_DIM}· Verified on disk${ANSI_RESET}\n")
-            append("${ANSI_DIM}Runtime: Bridge Ready — add libproot.so · Rootfs: ${if (rootfsReady) "extracted" else "extracting…"} · $sessionLabel${ANSI_RESET}\n")
-            append("${ANSI_DIM}Live Debian 13 APT & built-in curl active. Type 'help' for commands.${ANSI_RESET}\n\n")
+            append("${ANSI_YELLOW}PRoot binary missing (libproot.so)${ANSI_RESET}")
+            if (rootfsReady) append("${ANSI_DIM} · rootfs loaded${ANSI_RESET}")
+            append("\n")
+            append("${ANSI_DIM}Debian 13 APT, built-in curl & /system/bin/sh active · $sessionLabel${ANSI_RESET}\n\n")
         }
         emitText(banner)
         onCwdChanged(workspace.formatPromptPath(currentDir))
@@ -202,9 +202,9 @@ class LocalShellBackend(
     }
 
     private suspend fun handleSudo(args: List<String>) {
-        emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} Simulated root (-0) activates automatically once libproot.so and a full Debian 13 rootfs are present.\n")
+        emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} PRoot binary missing (libproot.so). Install arm64-v8a libproot.so to enable root UID mapping (-0).\n")
         if (args.isNotEmpty()) {
-            emitText("${ANSI_DIM}In bridge mode, run commands directly (e.g. apt update, apt search, curl) without sudo.${ANSI_RESET}\n")
+            emitText("${ANSI_DIM}Without libproot.so, run apt update, apt search, and curl directly.${ANSI_RESET}\n")
         }
     }
 

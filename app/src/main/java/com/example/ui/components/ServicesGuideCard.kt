@@ -41,7 +41,7 @@ fun ServicesAndDaemonsCard(
         subtitle = prootStatus.detailText,
         trailing = {
             StatusPill(
-                text = if (prootStatus.isActive) "PROOT" else "BRIDGE",
+                text = if (prootStatus.isActive) "PROOT" else "NO PROOT",
                 color = if (prootStatus.isActive) StatusSuccess else StatusWarning
             )
         }
@@ -90,9 +90,9 @@ fun ServicesAndDaemonsCard(
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             CapabilityBadgeRow(
-                label = "sudo (simulated -0)",
-                status = "Supported",
-                color = StatusSuccess
+                label = "sudo (-0 via PRoot)",
+                status = if (prootStatus.isProotBinaryPresent) "Supported" else "Requires libproot.so",
+                color = if (prootStatus.isProotBinaryPresent) StatusSuccess else StatusWarning
             )
             CapabilityBadgeRow(
                 label = "apt / Node / Python / OpenClaw",

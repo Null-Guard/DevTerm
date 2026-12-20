@@ -1,6 +1,9 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
+import android.os.Environment
+import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.compose.ui.text.TextRange
@@ -38,7 +41,6 @@ import java.io.File
 
 enum class AppDestination(val route: String, val label: String) {
     TERMINAL("terminal", "Terminal"),
-    IMAGES("images", "Debian Image"),
     FILES("files", "File Bridge"),
     BACKGROUND("background", "Background"),
     SETTINGS("settings", "Settings")
@@ -77,7 +79,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     private val _isImageInstalled = MutableStateFlow(false)
     val isImageInstalled: StateFlow<Boolean> = _isImageInstalled.asStateFlow()
 
-    private val _currentDestination = MutableStateFlow(AppDestination.IMAGES)
+    private val _currentDestination = MutableStateFlow(AppDestination.TERMINAL)
     val currentDestination: StateFlow<AppDestination> = _currentDestination.asStateFlow()
 
     private val _sessions = MutableStateFlow<List<TerminalSessionUi>>(emptyList())
@@ -125,6 +127,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             val initialPrefs = repository.preferencesFlow.first()
             val installed = workspace.isRealImageInstalled(initialPrefs.imageMetadata.storagePath)
             _isImageInstalled.value = installed
+            _prootStatus.value = ProotDebianBackend.inspectRuntime(
+                appContext,
+                initialPrefs.imageMetadata.customRootfsPath
+            )
 
             _downloadProgress.value = ImageDownloadProgress(
                 stage = if (installed) ImageStage.READY else initialPrefs.imageMetadata.stage,
@@ -134,17 +140,15 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 computedSha256 = if (installed) initialPrefs.imageMetadata.verifiedSha256 else ""
             )
 
-            if (installed) {
-                initSessions(initialPrefs.savedTabs, initialPrefs.activeTabId)
-                _currentDestination.value = AppDestination.TERMINAL
-                if (!extractor.isExtracted()) {
-                    ensureRootfsExtractedAsync(
-                        File(initialPrefs.imageMetadata.storagePath),
-                        initialPrefs.imageMetadata.verifiedSha256
-                    )
-                }
-            } else {
-                _currentDestination.value = AppDestination.IMAGES
+            // Always open directly into the live shell without blocking on a setup wizard
+            initSessions(initialPrefs.savedTabs, initialPrefs.activeTabId)
+            _currentDestination.value = AppDestination.TERMINAL
+
+            if (installed && !extractor.isExtracted()) {
+                ensureRootfsExtractedAsync(
+                    File(initialPrefs.imageMetadata.storagePath),
+                    initialPrefs.imageMetadata.verifiedSha256
+                )
             }
 
             refreshSafCounts(initialPrefs.bridgedFolders)
@@ -174,7 +178,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     private fun refreshStorageStats() {
         viewModelScope.launch(Dispatchers.IO) {
             _storageSnapshot.value = workspace.readStorageSnapshot()
-            _prootStatus.value = ProotDebianBackend.inspectRuntime(appContext)
+            _prootStatus.value = ProotDebianBackend.inspectRuntime(
+                appContext,
+                preferences.value.imageMetadata.customRootfsPath
+            )
         }
     }
 
@@ -223,6 +230,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             bridgedFoldersProvider = { preferences.value.bridgedFolders },
             startupScriptProvider = { preferences.value.startupScript },
             imageVersionProvider = { preferences.value.imageMetadata.version },
+            customRootfsPathProvider = { preferences.value.imageMetadata.customRootfsPath },
             onJobStateChanged = { running, jobLabel ->
                 _sessions.update { list ->
                     list.map { s ->
@@ -301,12 +309,8 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun navigateTo(destination: AppDestination) {
-        if (!_isImageInstalled.value && destination == AppDestination.TERMINAL) {
-            _currentDestination.value = AppDestination.IMAGES
-            return
-        }
         _currentDestination.value = destination
-        if (destination == AppDestination.IMAGES) refreshStorageStats()
+        if (destination == AppDestination.SETTINGS) refreshStorageStats()
         if (destination == AppDestination.FILES) refreshSafCounts(preferences.value.bridgedFolders)
     }
 
@@ -315,7 +319,6 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun createNewTab() {
-        if (!_isImageInstalled.value) return
         val id = "tab_${nextTabIndex++}"
         val title = "shell-${nextTabIndex - 1}"
         createBackendSession(id, title)
@@ -555,8 +558,6 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveImageMetadata(readyMeta, markSetupComplete = true)
                 _isImageInstalled.value = true
                 refreshStorageStats()
-                initSessions(preferences.value.savedTabs, preferences.value.activeTabId)
-                _currentDestination.value = AppDestination.TERMINAL
                 _statusMessage.value = "${resolved.versionLabel} verified and ready"
             }.onFailure { err ->
                 val message = err.message ?: "Download failed"
@@ -567,6 +568,81 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 repository.saveImageMetadata(meta.copy(stage = ImageStage.ERROR))
             }
         }
+    }
+
+    fun importRootfsArchive(uri: Uri, displayName: String, expectedSha256: String) {
+        downloadJob?.cancel()
+        val meta = preferences.value.imageMetadata.copy(
+            stage = ImageStage.DOWNLOADING,
+            expectedSha256 = expectedSha256.trim(),
+            storagePath = "",
+            customRootfsPath = ""
+        )
+        viewModelScope.launch { repository.saveImageMetadata(meta) }
+
+        downloadJob = viewModelScope.launch {
+            _downloadProgress.value = ImageDownloadProgress(ImageStage.DOWNLOADING, progress = 0f)
+            val result = downloader.importLocalArchive(
+                uri = uri,
+                displayName = displayName,
+                expectedSha256 = expectedSha256,
+                startupScript = preferences.value.startupScript
+            ) { prog ->
+                _downloadProgress.value = prog
+            }
+            result.onSuccess { resolved ->
+                val readyMeta = meta.copy(
+                    stage = ImageStage.READY,
+                    version = resolved.versionLabel,
+                    url = preferences.value.imageMetadata.url,
+                    compressedSizeBytes = resolved.file.length(),
+                    verifiedSha256 = resolved.sha256,
+                    storagePath = resolved.file.absolutePath,
+                    customRootfsPath = ""
+                )
+                repository.saveImageMetadata(readyMeta, markSetupComplete = true)
+                _isImageInstalled.value = true
+                refreshStorageStats()
+                _statusMessage.value = "Imported ${resolved.file.name}"
+            }.onFailure { err ->
+                _downloadProgress.value = ImageDownloadProgress(
+                    stage = ImageStage.ERROR,
+                    errorMessage = err.message ?: "Import failed"
+                )
+                repository.saveImageMetadata(meta.copy(stage = ImageStage.ERROR))
+            }
+        }
+    }
+
+    fun selectExistingRootfsFolder(treeUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolvedPath = resolveTreeUriToPath(treeUri) ?: treeUri.toString()
+            val updatedMeta = preferences.value.imageMetadata.copy(
+                customRootfsPath = resolvedPath,
+                stage = if (!resolvedPath.startsWith("content://")) ImageStage.READY else preferences.value.imageMetadata.stage
+            )
+            repository.saveImageMetadata(updatedMeta)
+            _prootStatus.value = ProotDebianBackend.inspectRuntime(appContext, resolvedPath)
+            val hasRootfs = _prootStatus.value.isFullRootfsPresent
+            _statusMessage.value = when {
+                hasRootfs -> "Selected Debian rootfs folder"
+                resolvedPath.startsWith("content://") -> "Saved SAF folder reference (import .tar.xz for direct PRoot path)"
+                else -> "Folder saved (no bin/sh or usr/bin/env detected)"
+            }
+        }
+    }
+
+    private fun resolveTreeUriToPath(treeUri: Uri): String? {
+        return runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parts = docId.split(':', limit = 2)
+            if (parts.size == 2 && parts[0].equals("primary", ignoreCase = true)) {
+                val base = Environment.getExternalStorageDirectory().absolutePath
+                "$base/${parts[1].trimStart('/')}"
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     fun pauseImageDownload() {
@@ -585,19 +661,18 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { downloader.deleteImageFiles() }
             _isImageInstalled.value = false
-            tearDownAllSessions()
             _downloadProgress.value = ImageDownloadProgress(ImageStage.NOT_INSTALLED)
             repository.saveImageMetadata(
                 DebianImageMetadata(
                     stage = ImageStage.NOT_INSTALLED,
                     url = preferences.value.imageMetadata.url,
-                    storagePath = ""
+                    storagePath = "",
+                    customRootfsPath = ""
                 ),
                 markSetupComplete = false
             )
             refreshStorageStats()
-            _currentDestination.value = AppDestination.IMAGES
-            _statusMessage.value = "Debian image removed"
+            _statusMessage.value = "Debian 13 rootfs cleared"
         }
     }
 

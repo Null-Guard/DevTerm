@@ -36,6 +36,7 @@ class DebTermPreferencesRepository(private val context: Context) {
         val IMAGE_VERIFIED_SHA = stringPreferencesKey("image_verified_sha")
         val IMAGE_SIZE_BYTES = longPreferencesKey("image_size_bytes")
         val IMAGE_STORAGE_PATH = stringPreferencesKey("image_storage_path")
+        val CUSTOM_ROOTFS_PATH = stringPreferencesKey("custom_rootfs_path")
         val STARTUP_SCRIPT = stringPreferencesKey("startup_script")
         val RUN_STARTUP_ON_LAUNCH = booleanPreferencesKey("run_startup_on_launch")
         val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
@@ -80,7 +81,8 @@ class DebTermPreferencesRepository(private val context: Context) {
                 expectedSha256 = prefs[Keys.IMAGE_EXPECTED_SHA] ?: "",
                 verifiedSha256 = if (isRealFileOnDisk) (prefs[Keys.IMAGE_VERIFIED_SHA] ?: "") else "",
                 compressedSizeBytes = if (isRealFileOnDisk) (prefs[Keys.IMAGE_SIZE_BYTES] ?: 0L) else 0L,
-                storagePath = if (isRealFileOnDisk) savedPath else ""
+                storagePath = if (isRealFileOnDisk) savedPath else "",
+                customRootfsPath = prefs[Keys.CUSTOM_ROOTFS_PATH] ?: ""
             ),
             startupScript = prefs[Keys.STARTUP_SCRIPT] ?: DebianWorkspaceManager.DEFAULT_STARTUP_SCRIPT,
             runStartupOnLaunch = prefs[Keys.RUN_STARTUP_ON_LAUNCH] ?: true,
@@ -151,6 +153,7 @@ class DebTermPreferencesRepository(private val context: Context) {
             it[Keys.IMAGE_VERIFIED_SHA] = meta.verifiedSha256
             it[Keys.IMAGE_SIZE_BYTES] = meta.compressedSizeBytes
             it[Keys.IMAGE_STORAGE_PATH] = meta.storagePath
+            it[Keys.CUSTOM_ROOTFS_PATH] = meta.customRootfsPath
             if (markSetupComplete != null) {
                 it[Keys.HAS_COMPLETED_SETUP] = markSetupComplete
             }
@@ -229,7 +232,6 @@ class DebTermPreferencesRepository(private val context: Context) {
     }
 
     companion object {
-        const val DEFAULT_BOOKWORM_URL = "https://images.linuxcontainers.org/images/debian/bookworm/arm64/default/"
         const val DEFAULT_TRIXIE_URL = "https://images.linuxcontainers.org/images/debian/trixie/arm64/default/"
     }
 }

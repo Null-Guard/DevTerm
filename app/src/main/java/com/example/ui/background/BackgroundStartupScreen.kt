@@ -209,7 +209,7 @@ fun BackgroundStartupScreen(
                         )
                         MetricMiniTile(
                             label = "Process RAM",
-                            value = if (serviceStatus.isRunning) "${serviceStatus.estimatedMemoryMb} MB" else "0 MB",
+                            value = if (serviceStatus.isRunning) "${serviceStatus.processMemoryMb} MB" else "0 MB",
                             valueColor = if (serviceStatus.isRunning) accent else TextMuted,
                             modifier = Modifier.weight(1f)
                         )

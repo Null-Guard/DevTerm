@@ -37,7 +37,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.Settings
@@ -79,7 +78,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.example.backend.ImageStage
 import com.example.ui.AppDestination
 import com.example.ui.DebTermViewModel
 import com.example.ui.background.BackgroundStartupScreen
@@ -89,7 +87,6 @@ import com.example.ui.background.isIgnoringBatteryOptimizations
 import com.example.ui.components.HairlineDivider
 import com.example.ui.components.StatusPill
 import com.example.ui.files.FileBridgeScreen
-import com.example.ui.images.ImageManagerScreen
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.TerminalAppearanceControls
 import com.example.ui.terminal.TerminalScreen
@@ -127,7 +124,6 @@ fun DebTermApp(
 ) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val isPrefsLoaded by viewModel.isPreferencesLoaded.collectAsStateWithLifecycle()
-    val isImageInstalled by viewModel.isImageInstalled.collectAsStateWithLifecycle()
     val serviceStatus by viewModel.serviceStatus.collectAsStateWithLifecycle()
     val destination by viewModel.currentDestination.collectAsStateWithLifecycle()
     val sessions by viewModel.sessions.collectAsStateWithLifecycle()
@@ -171,8 +167,8 @@ fun DebTermApp(
         viewModel.clearStatusMessage()
     }
 
-    // Back gesture from sub-screens or open drawer returns cleanly to the Terminal (once installed)
-    BackHandler(enabled = drawerState.isOpen || (isImageInstalled && destination != AppDestination.TERMINAL)) {
+    // Back gesture from sub-screens or open drawer returns cleanly to the Terminal
+    BackHandler(enabled = drawerState.isOpen || destination != AppDestination.TERMINAL) {
         if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
         } else {
@@ -180,7 +176,7 @@ fun DebTermApp(
         }
     }
 
-    val needsOnboarding = isImageInstalled && !prefs.onboardingChecklistDismissed &&
+    val needsOnboarding = !prefs.onboardingChecklistDismissed &&
         (!hasNotificationPermission(context) || !isIgnoringBatteryOptimizations(context))
 
     DebTermTheme(terminalTheme = termTheme) {
@@ -202,12 +198,11 @@ fun DebTermApp(
 
         ModalNavigationDrawer(
             drawerState = drawerState,
-            gesturesEnabled = isImageInstalled,
+            gesturesEnabled = true,
             drawerContent = {
                 DebTermDrawerSheet(
                     activeDestination = destination,
                     isServiceRunning = serviceStatus.isRunning,
-                    imageReady = isImageInstalled,
                     mountedFoldersCount = prefs.bridgedFolders.count { it.isEnabled && it.hasPersistedPermission },
                     onSelectDestination = { target ->
                         viewModel.navigateTo(target)
@@ -248,7 +243,7 @@ fun DebTermApp(
                         )
                 ) {
                     Crossfade(
-                        targetState = if (!isImageInstalled) AppDestination.IMAGES else destination,
+                        targetState = destination,
                         animationSpec = tween(durationMillis = 160),
                         label = "screen_crossfade"
                     ) { screen ->
@@ -277,18 +272,6 @@ fun DebTermApp(
                                 onExtraKey = viewModel::onExtraKey,
                                 onPasteText = viewModel::pasteText,
                                 onFontSizeChange = viewModel::setFontSize
-                            )
-
-                            AppDestination.IMAGES -> ImageManagerScreen(
-                                metadata = prefs.imageMetadata,
-                                progress = downloadProgress,
-                                storageSnapshot = storageSnapshot,
-                                isFirstRunSetup = !isImageInstalled,
-                                onStartDownload = viewModel::startImageDownload,
-                                onPauseDownload = viewModel::pauseImageDownload,
-                                onDeleteImage = viewModel::deleteImage,
-                                onOpenTerminal = { viewModel.navigateTo(AppDestination.TERMINAL) },
-                                onBackClick = { viewModel.navigateTo(AppDestination.TERMINAL) }
                             )
 
                             AppDestination.FILES -> FileBridgeScreen(
@@ -332,12 +315,20 @@ fun DebTermApp(
                                 cursorStyle = prefs.cursorStyle,
                                 showExtraKeys = prefs.showExtraKeys,
                                 prootStatus = prootStatus,
+                                rootfsMetadata = prefs.imageMetadata,
+                                downloadProgress = downloadProgress,
+                                storageSnapshot = storageSnapshot,
                                 runStartupOnLaunch = prefs.runStartupOnLaunch,
                                 onSelectTheme = viewModel::setTerminalTheme,
                                 onFontSizeChange = viewModel::setFontSize,
                                 onSelectCursorStyle = viewModel::setCursorStyle,
                                 onToggleExtraKeys = viewModel::setShowExtraKeys,
                                 onToggleRunStartupOnLaunch = viewModel::setRunStartupOnLaunch,
+                                onStartDownload = viewModel::startImageDownload,
+                                onImportArchive = viewModel::importRootfsArchive,
+                                onSelectRootfsFolder = viewModel::selectExistingRootfsFolder,
+                                onPauseDownload = viewModel::pauseImageDownload,
+                                onDeleteRootfs = viewModel::deleteImage,
                                 onNavigate = viewModel::navigateTo,
                                 onBackClick = { viewModel.navigateTo(AppDestination.TERMINAL) }
                             )
@@ -446,7 +437,6 @@ fun DebTermApp(
 private fun DebTermDrawerSheet(
     activeDestination: AppDestination,
     isServiceRunning: Boolean,
-    imageReady: Boolean,
     mountedFoldersCount: Int,
     onSelectDestination: (AppDestination) -> Unit,
     onOpenOnboarding: () -> Unit
@@ -510,15 +500,6 @@ private fun DebTermDrawerSheet(
                 badge = null,
                 onClick = { onSelectDestination(AppDestination.TERMINAL) },
                 testTag = "drawer_terminal"
-            )
-            DrawerNavItem(
-                icon = Icons.Outlined.CloudDownload,
-                label = "Debian Image",
-                selected = activeDestination == AppDestination.IMAGES,
-                badge = if (imageReady) "READY" else "SETUP",
-                badgePositive = imageReady,
-                onClick = { onSelectDestination(AppDestination.IMAGES) },
-                testTag = "drawer_images"
             )
             DrawerNavItem(
                 icon = Icons.Outlined.FolderOpen,

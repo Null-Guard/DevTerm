@@ -1,6 +1,7 @@
 package com.example.backend
 
 import android.content.Context
+import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -297,6 +298,130 @@ class DebianImageDownloader(
                     )
                 )
             }
+        } catch (t: Throwable) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
+            Result.failure(t)
+        }
+    }
+
+    /**
+     * Imports a user-selected local Debian rootfs tarball (.tar.xz or .tar.gz)
+     * via Storage Access Framework URI, validates archive magic bytes, verifies
+     * SHA-256 when provided, and extracts real Debian metadata into app storage.
+     */
+    suspend fun importLocalArchive(
+        uri: Uri,
+        displayName: String,
+        expectedSha256: String,
+        startupScript: String,
+        onProgress: (ImageDownloadProgress) -> Unit
+    ): Result<ResolvedImageResult> = withContext(Dispatchers.IO) {
+        try {
+            val safeName = displayName
+                .substringAfterLast('/')
+                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .ifBlank { "debian-trixie-arm64-rootfs.tar.xz" }
+            val targetFile = getTargetFile(safeName)
+            val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+
+            onProgress(ImageDownloadProgress(stage = ImageStage.DOWNLOADING, progress = 0f))
+
+            val totalBytes = runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+            }.getOrDefault(0L).coerceAtLeast(0L)
+
+            val input = context.contentResolver.openInputStream(uri)
+                ?: return@withContext Result.failure(IllegalStateException("Could not open selected archive."))
+
+            var copied = 0L
+            var lastEmitMs = 0L
+            val buffer = ByteArray(32 * 1024)
+            input.use { src ->
+                FileOutputStream(partFile, false).use { dst ->
+                    var read: Int
+                    while (src.read(buffer).also { read = it } != -1) {
+                        currentCoroutineContext().ensureActive()
+                        dst.write(buffer, 0, read)
+                        copied += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 100L || (totalBytes > 0L && copied == totalBytes)) {
+                            lastEmitMs = now
+                            val fraction = if (totalBytes > 0L) {
+                                (copied.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            } else 0.5f
+                            onProgress(
+                                ImageDownloadProgress(
+                                    stage = ImageStage.DOWNLOADING,
+                                    progress = fraction,
+                                    downloadedBytes = copied,
+                                    totalBytes = totalBytes
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            onProgress(
+                ImageDownloadProgress(
+                    stage = ImageStage.VERIFYING_SHA256,
+                    progress = 1f,
+                    downloadedBytes = copied,
+                    totalBytes = copied
+                )
+            )
+
+            if (!hasValidArchiveHeader(partFile)) {
+                partFile.delete()
+                return@withContext Result.failure(
+                    IllegalStateException("Selected file is not a valid .tar.xz or .tar.gz archive.")
+                )
+            }
+
+            val digest = computeSha256(partFile)
+            val expected = expectedSha256.trim().lowercase()
+            if (expected.isNotEmpty() && digest.lowercase() != expected) {
+                partFile.delete()
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "SHA-256 verification failed.\nExpected: ${expected.take(16)}…\nGot: ${digest.take(16)}…"
+                    )
+                )
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+
+            val versionLabel = labelFromUrl(safeName)
+            workspace.initializeFromVerifiedImage(
+                archiveFile = targetFile,
+                versionLabel = versionLabel,
+                sourceUrl = "local://$safeName",
+                sha256 = digest,
+                startupScript = startupScript
+            )
+            RootfsExtractor(workspace).extractRealRootfs(targetFile, digest)
+
+            onProgress(
+                ImageDownloadProgress(
+                    stage = ImageStage.READY,
+                    progress = 1f,
+                    downloadedBytes = targetFile.length(),
+                    totalBytes = targetFile.length(),
+                    computedSha256 = digest
+                )
+            )
+            Result.success(
+                ResolvedImageResult(
+                    file = targetFile,
+                    resolvedUrl = "local://$safeName",
+                    versionLabel = versionLabel,
+                    sha256 = digest
+                )
+            )
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
             Result.failure(t)

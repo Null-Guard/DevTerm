@@ -45,7 +45,8 @@ data class DebianImageMetadata(
     val expectedSha256: String = "",
     val verifiedSha256: String = "",
     val compressedSizeBytes: Long = 0L,
-    val storagePath: String = ""
+    val storagePath: String = "",
+    val customRootfsPath: String = ""
 )
 
 data class AppPreferencesState(

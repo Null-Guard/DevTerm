@@ -18,10 +18,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.net.Uri
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.BatteryChargingFull
-import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material3.Icon
@@ -43,8 +42,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.backend.ImageDownloadProgress
 import com.example.backend.ProotRuntimeStatus
+import com.example.backend.StorageSnapshot
 import com.example.data.CursorStyle
+import com.example.data.DebianImageMetadata
 import com.example.ui.AppDestination
 import com.example.ui.background.BatteryOnboardingChecklistCard
 import com.example.ui.components.DebTermSectionCard
@@ -70,12 +72,20 @@ fun SettingsScreen(
     cursorStyle: CursorStyle,
     showExtraKeys: Boolean,
     prootStatus: ProotRuntimeStatus,
+    rootfsMetadata: DebianImageMetadata,
+    downloadProgress: ImageDownloadProgress,
+    storageSnapshot: StorageSnapshot,
     runStartupOnLaunch: Boolean,
     onSelectTheme: (String) -> Unit,
     onFontSizeChange: (Float) -> Unit,
     onSelectCursorStyle: (CursorStyle) -> Unit,
     onToggleExtraKeys: (Boolean) -> Unit,
     onToggleRunStartupOnLaunch: (Boolean) -> Unit,
+    onStartDownload: (url: String, sha256: String) -> Unit,
+    onImportArchive: (uri: Uri, displayName: String, sha256: String) -> Unit,
+    onSelectRootfsFolder: (treeUri: Uri) -> Unit,
+    onPauseDownload: () -> Unit,
+    onDeleteRootfs: () -> Unit,
     onNavigate: (AppDestination) -> Unit,
     onBackClick: () -> Unit
 ) {
@@ -115,6 +125,18 @@ fun SettingsScreen(
                     onToggleExtraKeys = onToggleExtraKeys
                 )
 
+                SectionEyebrow("Debian 13 Rootfs")
+                DebianRootfsCard(
+                    metadata = rootfsMetadata,
+                    progress = downloadProgress,
+                    storageSnapshot = storageSnapshot,
+                    onStartDownload = onStartDownload,
+                    onImportArchive = onImportArchive,
+                    onSelectRootfsFolder = onSelectRootfsFolder,
+                    onPauseDownload = onPauseDownload,
+                    onDeleteRootfs = onDeleteRootfs
+                )
+
                 SectionEyebrow("Services & Daemons")
                 ServicesAndDaemonsCard(
                     prootStatus = prootStatus,
@@ -124,13 +146,6 @@ fun SettingsScreen(
 
                 SectionEyebrow("Environment Modules")
                 DebTermSectionCard {
-                    SettingsNavRow(
-                        icon = Icons.Outlined.CloudDownload,
-                        title = "Debian 13 Image Manager",
-                        subtitle = "Official trixie arm64 rootfs URL & SHA-256 verification",
-                        onClick = { onNavigate(AppDestination.IMAGES) }
-                    )
-                    HairlineDivider()
                     SettingsNavRow(
                         icon = Icons.Outlined.FolderOpen,
                         title = "Android File Bridge",

@@ -32,12 +32,11 @@ data class ProotRuntimeStatus(
  *
  * If a prebuilt arm64-v8a `libproot.so` binary exists in `nativeLibraryDir`
  * (or app-internal `files/proot/`) AND an executable Debian 13 rootfs is
- * extracted, it launches PRoot with `--link2symlink`, `-0` (simulated root),
+ * available, it launches PRoot with `--link2symlink`, `-0` (root UID mapping),
  * `/dev`, `/proc`, `/sys`, and bridged Android folder bind mounts.
  *
- * Otherwise, it gracefully falls back to [LocalShellBackend] (real `/system/bin/sh`
- * + live Debian 13 APT HTTP client + built-in `curl`) and exposes a clear
- * runtime status badge.
+ * Otherwise, it falls back to [LocalShellBackend] (real `/system/bin/sh` +
+ * live Debian 13 APT HTTP client + built-in `curl`) with a minimal status line.
  */
 class ProotDebianBackend(
     private val context: Context,
@@ -45,12 +44,13 @@ class ProotDebianBackend(
     private val bridgedFoldersProvider: () -> List<BridgedFolder> = { emptyList() },
     private val startupScriptProvider: () -> String = { DebianWorkspaceManager.DEFAULT_STARTUP_SCRIPT },
     private val imageVersionProvider: () -> String = { "Debian 13 (Trixie) arm64" },
+    private val customRootfsPathProvider: () -> String = { "" },
     private val onJobStateChanged: (Boolean, String?) -> Unit = { _, _ -> },
     private val onCwdChanged: (String) -> Unit = {}
 ) : TerminalBackend {
 
     private val workspace = DebianWorkspaceManager(context)
-    private val runtimeStatus: ProotRuntimeStatus = inspectRuntime(context)
+    private val runtimeStatus: ProotRuntimeStatus = inspectRuntime(context, customRootfsPathProvider())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _outputFlow = MutableSharedFlow<ByteArray>(extraBufferCapacity = 512)
@@ -102,7 +102,7 @@ class ProotDebianBackend(
         }
 
         try {
-            val rootDir = workspace.workspaceRoot
+            val rootDir = resolveActiveRootDir(context, customRootfsPathProvider())
             val tmpDir = workspace.tmpDir.apply { mkdirs() }
             val cmd = buildProotCommand(prootBin, rootDir, bridgedFoldersProvider())
             val pb = ProcessBuilder(cmd)
@@ -118,9 +118,7 @@ class ProotDebianBackend(
             prootStdin = proc.outputStream
             status = BackendStatus.CONNECTED
             onCwdChanged("~")
-            emitText(
-                "\u001B[32mPRoot Active\u001B[0m · ${imageVersionProvider()} · -0 (fake root) · --link2symlink\n"
-            )
+            emitText("\u001B[32mDebian 13 · PRoot Ready\u001B[0m\n")
 
             readerJob = scope.launch {
                 val input: InputStream = proc.inputStream
@@ -137,9 +135,7 @@ class ProotDebianBackend(
                 }
             }
         } catch (t: Throwable) {
-            emitText(
-                "\u001B[33m[PRoot fallback]\u001B[0m Could not start libproot.so (${t.message}). Switching to bridge mode.\n"
-            )
+            emitText("\u001B[33mPRoot start failed:\u001B[0m ${t.message}\n")
             fallbackForwardJob = scope.launch {
                 fallbackBackend.outputFlow.collect { _outputFlow.emit(it) }
             }
@@ -271,7 +267,16 @@ class ProotDebianBackend(
     }
 
     companion object {
-        fun inspectRuntime(context: Context): ProotRuntimeStatus {
+        fun resolveActiveRootDir(context: Context, customRootfsPath: String = ""): File {
+            val custom = customRootfsPath.trim()
+            if (custom.isNotEmpty() && !custom.startsWith("content://")) {
+                val dir = File(custom)
+                if (dir.exists() && dir.isDirectory) return dir
+            }
+            return DebianWorkspaceManager(context).workspaceRoot
+        }
+
+        fun inspectRuntime(context: Context, customRootfsPath: String = ""): ProotRuntimeStatus {
             val nativeDir = File(context.applicationInfo.nativeLibraryDir)
             val candidateBinaries = listOf(
                 File(nativeDir, "libproot.so"),
@@ -279,20 +284,20 @@ class ProotDebianBackend(
                 File(context.filesDir, "proot/proot")
             )
             val foundBinary = candidateBinaries.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
-            val workspaceRoot = DebianWorkspaceManager(context).workspaceRoot
+            val workspaceRoot = resolveActiveRootDir(context, customRootfsPath)
             val hasFullRootfs = File(workspaceRoot, "bin/sh").exists() || File(workspaceRoot, "usr/bin/env").exists()
             val isActive = foundBinary != null && hasFullRootfs
 
             val badge = when {
-                isActive -> "PRoot Active"
-                foundBinary != null -> "PRoot Binary Ready — extract rootfs"
-                else -> "Bridge Ready — add libproot.so"
+                isActive -> "Debian 13 · PRoot Ready"
+                foundBinary != null -> "Rootfs missing"
+                else -> "PRoot binary missing (libproot.so)"
             }
 
             val detail = when {
-                isActive -> "Running prebuilt arm64 libproot.so with --link2symlink, -0 (simulated root), and Android bind mounts."
-                foundBinary != null -> "Found ${foundBinary.name}. Waiting for full executable Debian 13 (trixie) rootfs under files/debian_workspace/."
-                else -> "Place a prebuilt arm64-v8a libproot.so in app/src/main/jniLibs/arm64-v8a/ to enable full PRoot rootfs execution. Bridge shell & Debian 13 APT client are active."
+                isActive -> "PRoot running with --link2symlink, -0 UID mapping, and Android bind mounts."
+                foundBinary != null -> "Found ${foundBinary.name}. Download or import a Debian 13 (trixie) arm64 rootfs in Settings."
+                else -> "Place arm64-v8a libproot.so in app/src/main/jniLibs/arm64-v8a/ for PRoot execution. Live Debian 13 APT, built-in curl, and Android shell are active."
             }
 
             return ProotRuntimeStatus(
