@@ -13,30 +13,38 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
 data class ProotRuntimeStatus(
     val prootBinaryFile: File?,
+    val loaderBinaryFile: File?,
     val isProotBinaryPresent: Boolean,
+    val isProotExecutable: Boolean,
+    val isLoaderPresent: Boolean,
     val isFullRootfsPresent: Boolean,
     val isActive: Boolean,
     val badgeLabel: String,
     val detailText: String,
-    val expectedNativePath: String
+    val expectedNativePath: String,
+    val nativeLibraryDir: String,
+    val nativeDirFiles: List<String>,
+    val rootDirPath: String,
+    val diagnosticReport: String
 )
 
 /**
- * PRoot-ready TerminalBackend for Debian 13 (trixie, arm64).
- * Does NOT require compiling C/C++ or NDK code in Gradle.
+ * PRoot TerminalBackend for Debian 13 (trixie, arm64).
  *
- * If a prebuilt arm64-v8a `libproot.so` binary exists in `nativeLibraryDir`
- * (or app-internal `files/proot/`) AND an executable Debian 13 rootfs is
- * available, it launches PRoot with `--link2symlink`, `-0` (root UID mapping),
- * `/dev`, `/proc`, `/sys`, and bridged Android folder bind mounts.
+ * Resolves prebuilt arm64-v8a `libproot.so` and `libproot-loader.so` directly
+ * from `context.applicationInfo.nativeLibraryDir`, copies `assets/libtalloc.so.2`
+ * to `files/lib/libtalloc.so.2`, and launches PRoot with the required loader,
+ * library, and temp directory environment variables.
  *
- * Otherwise, it falls back to [LocalShellBackend] (real `/system/bin/sh` +
- * live Debian 13 APT HTTP client + built-in `curl`) with a minimal status line.
+ * Falls back to [LocalShellBackend] (real `/system/bin/sh` + live Debian 13
+ * APT HTTP client + built-in `curl`) when PRoot or a full executable rootfs is
+ * unavailable, printing exact runtime diagnostics.
  */
 class ProotDebianBackend(
     private val context: Context,
@@ -50,7 +58,7 @@ class ProotDebianBackend(
 ) : TerminalBackend {
 
     private val workspace = DebianWorkspaceManager(context)
-    private val runtimeStatus: ProotRuntimeStatus = inspectRuntime(context, customRootfsPathProvider())
+    private var runtimeStatus: ProotRuntimeStatus = inspectRuntime(context, customRootfsPathProvider())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _outputFlow = MutableSharedFlow<ByteArray>(extraBufferCapacity = 512)
@@ -62,6 +70,7 @@ class ProotDebianBackend(
         bridgedFoldersProvider = bridgedFoldersProvider,
         startupScriptProvider = startupScriptProvider,
         imageVersionProvider = imageVersionProvider,
+        customRootfsPathProvider = customRootfsPathProvider,
         onJobStateChanged = onJobStateChanged,
         onCwdChanged = onCwdChanged
     )
@@ -76,12 +85,15 @@ class ProotDebianBackend(
     private var fallbackForwardJob: Job? = null
 
     val isUsingProot: Boolean
-        get() = runtimeStatus.isActive
+        get() = runtimeStatus.isActive && prootProcess != null
 
     override fun getStatus(): BackendStatus =
-        if (runtimeStatus.isActive) status else fallbackBackend.getStatus()
+        if (isUsingProot) status else fallbackBackend.getStatus()
 
     override suspend fun connect() {
+        ensureLibTallocExtracted(context)
+        runtimeStatus = inspectRuntime(context, customRootfsPathProvider())
+
         if (!runtimeStatus.isActive) {
             if (fallbackForwardJob == null) {
                 fallbackForwardJob = scope.launch {
@@ -102,13 +114,20 @@ class ProotDebianBackend(
         }
 
         try {
+            val libFile = ensureLibTallocExtracted(context)
+            val libDir = libFile?.parentFile ?: File(context.filesDir, "lib").apply { mkdirs() }
+            val nativeDirPath = context.applicationInfo.nativeLibraryDir
+            val loaderFile = runtimeStatus.loaderBinaryFile ?: File(nativeDirPath, "libproot-loader.so")
+            val prootTmpDir = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
             val rootDir = resolveActiveRootDir(context, customRootfsPathProvider())
-            val tmpDir = workspace.tmpDir.apply { mkdirs() }
+
             val cmd = buildProotCommand(prootBin, rootDir, bridgedFoldersProvider())
             val pb = ProcessBuilder(cmd)
                 .redirectErrorStream(true)
             val env = pb.environment()
-            env["PROOT_TMP_DIR"] = tmpDir.absolutePath
+            env["LD_LIBRARY_PATH"] = "${libDir.absolutePath}:$nativeDirPath"
+            env["PROOT_LOADER"] = loaderFile.absolutePath
+            env["PROOT_TMP_DIR"] = prootTmpDir.absolutePath
             env["HOME"] = "/root"
             env["TERM"] = "xterm-256color"
             env["LANG"] = "C.UTF-8"
@@ -135,9 +154,16 @@ class ProotDebianBackend(
                 }
             }
         } catch (t: Throwable) {
-            emitText("\u001B[33mPRoot start failed:\u001B[0m ${t.message}\n")
-            fallbackForwardJob = scope.launch {
-                fallbackBackend.outputFlow.collect { _outputFlow.emit(it) }
+            prootProcess = null
+            prootStdin = null
+            emitText(
+                "\u001B[31mPRoot start failed:\u001B[0m ${t.message}\n" +
+                    "\u001B[2m${runtimeStatus.diagnosticReport}\u001B[0m\n"
+            )
+            if (fallbackForwardJob == null) {
+                fallbackForwardJob = scope.launch {
+                    fallbackBackend.outputFlow.collect { _outputFlow.emit(it) }
+                }
             }
             fallbackBackend.connect()
             status = fallbackBackend.getStatus()
@@ -145,7 +171,7 @@ class ProotDebianBackend(
     }
 
     override suspend fun write(bytes: ByteArray) {
-        if (!runtimeStatus.isActive || prootProcess == null) {
+        if (!isUsingProot) {
             fallbackBackend.write(bytes)
             return
         }
@@ -158,7 +184,7 @@ class ProotDebianBackend(
     }
 
     suspend fun executeLine(command: String) {
-        if (!runtimeStatus.isActive || prootProcess == null) {
+        if (!isUsingProot) {
             fallbackBackend.executeLine(command)
             return
         }
@@ -167,7 +193,7 @@ class ProotDebianBackend(
     }
 
     suspend fun emitSystemNotice(message: String) {
-        if (!runtimeStatus.isActive || prootProcess == null) {
+        if (!isUsingProot) {
             fallbackBackend.emitSystemNotice(message)
         } else {
             emitText("$message\n")
@@ -181,7 +207,7 @@ class ProotDebianBackend(
         fallbackBackend.completeCommand(prefix)
 
     override suspend fun resize(cols: Int, rows: Int) {
-        if (!runtimeStatus.isActive) fallbackBackend.resize(cols, rows)
+        if (!isUsingProot) fallbackBackend.resize(cols, rows)
     }
 
     override suspend fun close() {
@@ -210,7 +236,6 @@ class ProotDebianBackend(
             "-b", "/sys"
         )
 
-        // Mount bridged Android folders into /mnt/android/<Folder> and ~/android/<Folder>
         val folderMappings = mapOf(
             "Download" to Environment.DIRECTORY_DOWNLOADS,
             "Downloads" to Environment.DIRECTORY_DOWNLOADS,
@@ -233,7 +258,6 @@ class ProotDebianBackend(
             }
         }
 
-        // Standard fallback bind mounts if host directories are readable
         listOf(
             "Download" to Environment.DIRECTORY_DOWNLOADS,
             "Documents" to Environment.DIRECTORY_DOCUMENTS,
@@ -267,6 +291,30 @@ class ProotDebianBackend(
     }
 
     companion object {
+        private const val LIBTALLOC_ASSET_NAME = "libtalloc.so.2"
+        private const val PROOT_LIB_NAME = "libproot.so"
+        private const val PROOT_LOADER_NAME = "libproot-loader.so"
+
+        /**
+         * Copies `assets/libtalloc.so.2` into `files/lib/libtalloc.so.2` if missing or empty.
+         */
+        fun ensureLibTallocExtracted(context: Context): File? {
+            return runCatching {
+                val libDir = File(context.filesDir, "lib").apply { mkdirs() }
+                val target = File(libDir, LIBTALLOC_ASSET_NAME)
+                if (!target.exists() || target.length() == 0L) {
+                    context.assets.open(LIBTALLOC_ASSET_NAME).use { input ->
+                        FileOutputStream(target, false).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    target.setReadable(true, false)
+                    target.setExecutable(true, false)
+                }
+                target
+            }.getOrNull()
+        }
+
         fun resolveActiveRootDir(context: Context, customRootfsPath: String = ""): File {
             val custom = customRootfsPath.trim()
             if (custom.isNotEmpty() && !custom.startsWith("content://")) {
@@ -277,37 +325,68 @@ class ProotDebianBackend(
         }
 
         fun inspectRuntime(context: Context, customRootfsPath: String = ""): ProotRuntimeStatus {
-            val nativeDir = File(context.applicationInfo.nativeLibraryDir)
-            val candidateBinaries = listOf(
-                File(nativeDir, "libproot.so"),
-                File(context.filesDir, "proot/libproot.so"),
-                File(context.filesDir, "proot/proot")
-            )
-            val foundBinary = candidateBinaries.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+            val nativeDirPath = context.applicationInfo.nativeLibraryDir.orEmpty()
+            val nativeDir = File(nativeDirPath)
+            val prootFile = File(nativeDir, PROOT_LIB_NAME)
+            val loaderFile = File(nativeDir, PROOT_LOADER_NAME)
+
+            val nativeDirFiles = runCatching {
+                if (nativeDir.exists() && nativeDir.isDirectory) {
+                    nativeDir.listFiles()?.map { it.name }?.sorted().orEmpty()
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
+
+            val prootExists = prootFile.exists() && prootFile.isFile && prootFile.length() > 0L
+            val prootExec = prootExists && prootFile.canExecute()
+            val loaderExists = loaderFile.exists() && loaderFile.isFile && loaderFile.length() > 0L
+            val loaderExec = loaderExists && loaderFile.canExecute()
+
             val workspaceRoot = resolveActiveRootDir(context, customRootfsPath)
             val hasFullRootfs = File(workspaceRoot, "bin/sh").exists() || File(workspaceRoot, "usr/bin/env").exists()
-            val isActive = foundBinary != null && hasFullRootfs
+            val isActive = prootExists && prootExec && loaderExists && hasFullRootfs
+
+            val filesListText = if (nativeDirFiles.isEmpty()) "(none)" else nativeDirFiles.joinToString(", ")
+            val diagnosticReport = buildString {
+                appendLine("nativeLibraryDir: $nativeDirPath (exists=${nativeDir.exists()})")
+                appendLine("$PROOT_LIB_NAME: exists=$prootExists, executable=$prootExec, size=${if (prootFile.exists()) prootFile.length() else 0}")
+                appendLine("$PROOT_LOADER_NAME: exists=$loaderExists, executable=$loaderExec, size=${if (loaderFile.exists()) loaderFile.length() else 0}")
+                appendLine("files in nativeLibraryDir: $filesListText")
+                append("rootfs: ${workspaceRoot.absolutePath} (executable=$hasFullRootfs)")
+            }
 
             val badge = when {
                 isActive -> "Debian 13 · PRoot Ready"
-                foundBinary != null -> "Rootfs missing"
+                prootExists && !prootExec -> "libproot.so not executable"
+                prootExists && !loaderExists -> "libproot-loader.so missing"
+                prootExists && !hasFullRootfs -> "Rootfs missing"
                 else -> "PRoot binary missing (libproot.so)"
             }
 
             val detail = when {
                 isActive -> "PRoot running with --link2symlink, -0 UID mapping, and Android bind mounts."
-                foundBinary != null -> "Found ${foundBinary.name}. Download or import a Debian 13 (trixie) arm64 rootfs in Settings."
-                else -> "Place arm64-v8a libproot.so in app/src/main/jniLibs/arm64-v8a/ for PRoot execution. Live Debian 13 APT, built-in curl, and Android shell are active."
+                prootExists && !prootExec -> "Found $PROOT_LIB_NAME in $nativeDirPath, but canExecute() is false."
+                prootExists && !loaderExists -> "Found $PROOT_LIB_NAME, but $PROOT_LOADER_NAME is missing in $nativeDirPath."
+                prootExists && !hasFullRootfs -> "Found $PROOT_LIB_NAME & $PROOT_LOADER_NAME. Waiting for full executable rootfs (bin/sh or usr/bin/env) in ${workspaceRoot.absolutePath}."
+                else -> "Checked $nativeDirPath. Found: $filesListText"
             }
 
             return ProotRuntimeStatus(
-                prootBinaryFile = foundBinary,
-                isProotBinaryPresent = foundBinary != null,
+                prootBinaryFile = if (prootExists) prootFile else null,
+                loaderBinaryFile = if (loaderExists) loaderFile else null,
+                isProotBinaryPresent = prootExists,
+                isProotExecutable = prootExec,
+                isLoaderPresent = loaderExists,
                 isFullRootfsPresent = hasFullRootfs,
                 isActive = isActive,
                 badgeLabel = badge,
                 detailText = detail,
-                expectedNativePath = File(nativeDir, "libproot.so").absolutePath
+                expectedNativePath = prootFile.absolutePath,
+                nativeLibraryDir = nativeDirPath,
+                nativeDirFiles = nativeDirFiles,
+                rootDirPath = workspaceRoot.absolutePath,
+                diagnosticReport = diagnosticReport
             )
         }
     }

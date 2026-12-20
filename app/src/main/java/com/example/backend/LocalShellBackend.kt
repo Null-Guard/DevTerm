@@ -29,6 +29,7 @@ class LocalShellBackend(
     private val bridgedFoldersProvider: () -> List<BridgedFolder> = { emptyList() },
     private val startupScriptProvider: () -> String = { DebianWorkspaceManager.DEFAULT_STARTUP_SCRIPT },
     private val imageVersionProvider: () -> String = { "Debian arm64" },
+    private val customRootfsPathProvider: () -> String = { "" },
     private val onJobStateChanged: (Boolean, String?) -> Unit = { _, _ -> },
     private val onCwdChanged: (String) -> Unit = {}
 ) : TerminalBackend {
@@ -64,10 +65,22 @@ class LocalShellBackend(
         status = BackendStatus.CONNECTED
 
         val rootfsReady = extractor.isExtracted()
+        val prootInfo = ProotDebianBackend.inspectRuntime(context, customRootfsPathProvider())
         val banner = buildString {
-            append("${ANSI_YELLOW}PRoot binary missing (libproot.so)${ANSI_RESET}")
-            if (rootfsReady) append("${ANSI_DIM} · rootfs loaded${ANSI_RESET}")
-            append("\n")
+            when {
+                !prootInfo.isProotBinaryPresent || !prootInfo.isProotExecutable || !prootInfo.isLoaderPresent -> {
+                    append("${ANSI_YELLOW}${prootInfo.badgeLabel}${ANSI_RESET}\n")
+                    append("${ANSI_DIM}${prootInfo.diagnosticReport}${ANSI_RESET}\n")
+                }
+                !prootInfo.isFullRootfsPresent -> {
+                    append("${ANSI_GREEN}libproot.so ready${ANSI_RESET} ${ANSI_DIM}· full rootfs missing (bin/sh or usr/bin/env)${ANSI_RESET}\n")
+                }
+                else -> {
+                    append("${ANSI_YELLOW}PRoot fallback active${ANSI_RESET}")
+                    if (rootfsReady) append("${ANSI_DIM} · rootfs loaded${ANSI_RESET}")
+                    append("\n")
+                }
+            }
             append("${ANSI_DIM}Debian 13 APT, built-in curl & /system/bin/sh active · $sessionLabel${ANSI_RESET}\n\n")
         }
         emitText(banner)
@@ -202,9 +215,18 @@ class LocalShellBackend(
     }
 
     private suspend fun handleSudo(args: List<String>) {
-        emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} PRoot binary missing (libproot.so). Install arm64-v8a libproot.so to enable root UID mapping (-0).\n")
+        val prootInfo = ProotDebianBackend.inspectRuntime(context, customRootfsPathProvider())
+        val header = when {
+            !prootInfo.isProotBinaryPresent -> "PRoot binary missing (libproot.so)."
+            !prootInfo.isProotExecutable -> "libproot.so found but not executable."
+            !prootInfo.isLoaderPresent -> "libproot-loader.so missing in nativeLibraryDir."
+            !prootInfo.isFullRootfsPresent -> "libproot.so ready, but full executable rootfs (bin/sh or usr/bin/env) is missing."
+            else -> "PRoot is installed, but this session fell back to /system/bin/sh."
+        }
+        emitText("${ANSI_YELLOW}sudo:${ANSI_RESET} $header\n")
+        emitText("${ANSI_DIM}${prootInfo.diagnosticReport}${ANSI_RESET}\n")
         if (args.isNotEmpty()) {
-            emitText("${ANSI_DIM}Without libproot.so, run apt update, apt search, and curl directly.${ANSI_RESET}\n")
+            emitText("${ANSI_DIM}Without an active PRoot session, run apt update, apt search, and curl directly.${ANSI_RESET}\n")
         }
     }
 

@@ -125,6 +125,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             refreshStorageStats()
             val initialPrefs = repository.preferencesFlow.first()
+            ProotDebianBackend.ensureLibTallocExtracted(appContext)
             val installed = workspace.isRealImageInstalled(initialPrefs.imageMetadata.storagePath)
             _isImageInstalled.value = installed
             _prootStatus.value = ProotDebianBackend.inspectRuntime(
