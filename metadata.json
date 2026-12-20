@@ -1,0 +1,6 @@
+{
+  "name": "DebTerm",
+  "description": "A native dark-mode Linux terminal app for running a Debian arm64 server environment with multi-tab sessions, sticky extra keys, image management, SAF folder bridging, and background keep-alive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
