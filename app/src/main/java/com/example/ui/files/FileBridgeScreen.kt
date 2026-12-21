@@ -149,7 +149,7 @@ fun FileBridgeScreen(
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "/mnt/android/<Folder>  ⇄  ~/android/<Folder>",
+                            text = "~/<Folder>  ⇄  ~/android/<Folder>  ⇄  /mnt/android/<Folder>",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 10.5.sp
@@ -194,7 +194,7 @@ fun FileBridgeScreen(
 
                 Spacer(Modifier.size(6.dp))
                 Text(
-                    text = "Tip: Run `ls ~/android/Downloads` in the terminal to list real files inside the granted folder.",
+                    text = "Tip: Connected folders appear directly in `ls` inside `~` — run `cd Downloads` (or `cd ~/android/Downloads`).",
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.sp

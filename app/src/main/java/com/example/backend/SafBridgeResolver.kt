@@ -73,6 +73,77 @@ class SafBridgeResolver(private val context: Context) {
     fun countItems(treeUriString: String): Int =
         listFolderChildren(treeUriString).getOrNull()?.size ?: -1
 
+    /**
+     * Attempts to map a SAF tree URI like `primary:Download` or `primary:Documents/Work`
+     * to its corresponding POSIX path under `/storage/emulated/0/`.
+     */
+    fun resolveHostDirFromTreeUri(treeUriString: String?): java.io.File? {
+        if (treeUriString.isNullOrBlank()) return null
+        return runCatching {
+            val treeUri = Uri.parse(treeUriString)
+            val docId = DocumentsContract.getTreeDocumentId(treeUri) ?: return null
+            if (!docId.startsWith("primary:")) return null
+            val rel = docId.removePrefix("primary:").trimStart('/')
+            val base = android.os.Environment.getExternalStorageDirectory()
+            if (rel.isEmpty()) base else java.io.File(base, rel)
+        }.getOrNull()
+    }
+
+    /**
+     * Mirrors accessible files from a SAF document tree into [targetDir] when Android
+     * scoped storage blocks direct POSIX `canRead()` bind mounts for PRoot.
+     * Skips oversized files (> [maxFileBytes]) and leaves existing unchanged files intact.
+     */
+    fun syncFolderToRootfs(
+        treeUriString: String,
+        targetDir: java.io.File,
+        maxFileBytes: Long = 25L * 1024L * 1024L,
+        maxTotalFiles: Int = 150
+    ): Int {
+        var copied = 0
+        runCatching {
+            targetDir.mkdirs()
+            val treeUri = Uri.parse(treeUriString)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri) ?: return 0
+
+            fun syncDir(parentDocId: String, destDir: java.io.File, depth: Int) {
+                if (depth > 2 || copied >= maxTotalFiles) return
+                destDir.mkdirs()
+                val children = queryChildren(treeUri, parentDocId)
+                for (entry in children) {
+                    if (copied >= maxTotalFiles) break
+                    val safeName = entry.name.replace('/', '_').trim()
+                    if (safeName.isEmpty() || safeName == "." || safeName == "..") continue
+                    val out = java.io.File(destDir, safeName)
+                    if (entry.isDirectory) {
+                        syncDir(entry.documentId, out, depth + 1)
+                    } else if (entry.sizeBytes in 0L..maxFileBytes) {
+                        val upToDate = out.exists() &&
+                            out.isFile &&
+                            out.length() == entry.sizeBytes &&
+                            (entry.lastModifiedMs <= 0L || out.lastModified() >= entry.lastModifiedMs - 2000L)
+                        if (upToDate) continue
+                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
+                        runCatching {
+                            context.contentResolver.openInputStream(docUri)?.use { input ->
+                                out.outputStream().use { output ->
+                                    input.copyTo(output, bufferSize = 16 * 1024)
+                                }
+                            }
+                            if (entry.lastModifiedMs > 0L) {
+                                out.setLastModified(entry.lastModifiedMs)
+                            }
+                            copied++
+                        }
+                    }
+                }
+            }
+
+            syncDir(rootDocId, targetDir, 0)
+        }
+        return copied
+    }
+
     private fun queryChildren(treeUri: Uri, parentDocId: String): List<SafDocumentEntry> {
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(

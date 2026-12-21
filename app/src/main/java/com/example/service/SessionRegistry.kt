@@ -7,6 +7,7 @@ import com.example.backend.ProotDebianBackend
 import com.example.backend.ProotRuntimeStatus
 import com.example.backend.RootfsExtractor
 import com.example.data.AppPreferencesState
+import com.example.data.BridgedFolder
 import com.example.data.DebTermPreferencesRepository
 import com.example.data.SavedTabMeta
 import com.example.ui.TerminalSessionUi
@@ -105,6 +106,12 @@ object SessionRegistry {
 
                 cachedTabHistories.clear()
                 cachedTabHistories.putAll(initialPrefs.tabHistories)
+
+                val rootDir = ProotDebianBackend.resolveActiveRootDir(
+                    ctx,
+                    initialPrefs.imageMetadata.customRootfsPath
+                )
+                ProotDebianBackend.syncBridgedFoldersInRootfs(ctx, rootDir, initialPrefs.bridgedFolders)
 
                 val shouldCreateTabs = synchronized(backendsLock) { backends.isEmpty() }
                 if (shouldCreateTabs) {
@@ -260,6 +267,28 @@ object SessionRegistry {
     fun completeCommand(prefix: String): String =
         activeBackend()?.completeCommand(prefix) ?: prefix
 
+    suspend fun handleTabKey(currentText: String): String =
+        activeBackend()?.handleTabKey(currentText) ?: currentText
+
+    fun syncBridgedFolders(folders: List<BridgedFolder>, notifyFolderName: String? = null) {
+        val ctx = appContext ?: return
+        registryScope.launch {
+            val rootDir = ProotDebianBackend.resolveActiveRootDir(
+                ctx,
+                latestPrefs.imageMetadata.customRootfsPath
+            )
+            val synced = ProotDebianBackend.syncBridgedFoldersInRootfs(ctx, rootDir, folders)
+            if (!notifyFolderName.isNullOrBlank()) {
+                val active = synced.any { it.equals(notifyFolderName, ignoreCase = true) }
+                if (active) {
+                    emitSystemNoticeToActive(
+                        "\u001B[32m[bridge]\u001B[0m Connected \u001B[34m$notifyFolderName/\u001B[0m — run \u001B[1mls\u001B[0m or \u001B[1mcd $notifyFolderName\u001B[0m (also at ~/android/$notifyFolderName)"
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun autoLaunchProotIfReady() {
         val ctx = appContext ?: return
         val status = withContext(Dispatchers.IO) {
@@ -355,6 +384,10 @@ object SessionRegistry {
                         if (s.id == id) s.copy(hasRunningJob = running, runningJobLabel = jobLabel) else s
                     }
                 }
+                val runningSessions = _sessions.value.filter { it.hasRunningJob }
+                val primaryLabel = runningSessions.firstOrNull { it.id == _activeTabId.value }?.runningJobLabel
+                    ?: runningSessions.firstOrNull()?.runningJobLabel
+                DebianBackgroundService.onRunningJobsChanged(ctx, runningSessions.size, primaryLabel)
             },
             onCwdChanged = { shortCwd ->
                 _sessions.update { list ->

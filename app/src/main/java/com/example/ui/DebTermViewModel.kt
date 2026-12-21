@@ -388,8 +388,18 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 SessionRegistry.writeToActive("\u001B".toByteArray(Charsets.UTF_8))
             }
             "Tab" -> {
-                val completed = SessionRegistry.completeCommand(cur.text)
-                _currentInput.value = TextFieldValue(completed, TextRange(completed.length))
+                val inputBefore = cur.text
+                viewModelScope.launch {
+                    val completed = SessionRegistry.handleTabKey(inputBefore)
+                    if (completed != inputBefore && _currentInput.value.text == inputBefore) {
+                        _currentInput.value = TextFieldValue(completed, TextRange(completed.length))
+                    }
+                }
+            }
+            "Clear" -> {
+                _ctrlArmed.value = false
+                _altArmed.value = false
+                SessionRegistry.writeToActive("\u000C".toByteArray(Charsets.UTF_8))
             }
             "↑" -> {
                 val entry = SessionRegistry.getHistoryEntry(-1, cur.text)
@@ -634,7 +644,8 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch { repository.saveBridgedFolders(updated) }
         refreshSafCounts(updated)
-        SessionRegistry.updateStatusMessage("$folderName mounted to ~/android/$folderName")
+        SessionRegistry.syncBridgedFolders(updated, notifyFolderName = folderName)
+        SessionRegistry.updateStatusMessage("$folderName bridged — run 'ls' then 'cd $folderName'")
     }
 
     fun toggleFolderEnabled(folderName: String, enabled: Boolean) {
@@ -643,6 +654,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch { repository.saveBridgedFolders(updated) }
         refreshSafCounts(updated)
+        SessionRegistry.syncBridgedFolders(updated, notifyFolderName = if (enabled) folderName else null)
+        if (enabled) {
+            SessionRegistry.updateStatusMessage("$folderName enabled — visible in 'ls' as $folderName/")
+        }
     }
 
     fun removeFolderBridge(folderName: String) {
@@ -657,6 +672,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch { repository.saveBridgedFolders(updated) }
         _folderItemCounts.update { it - folderName }
+        SessionRegistry.syncBridgedFolders(updated)
         SessionRegistry.updateStatusMessage("Unlinked $folderName")
     }
 

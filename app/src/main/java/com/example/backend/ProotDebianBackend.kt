@@ -102,6 +102,8 @@ class ProotDebianBackend(
     @Volatile
     private var currentCwdLabel: String = "~"
     @Volatile
+    private var currentRawPwd: String = "/root"
+    @Volatile
     private var isCommandRunning: Boolean = false
     @Volatile
     private var commandSeq: Long = 0L
@@ -151,11 +153,13 @@ class ProotDebianBackend(
             val loaderFile = runtimeStatus.loaderBinaryFile ?: File(nativeDirPath, "libproot-loader.so")
             val prootTmpDir = File(context.cacheDir, "proot-tmp").apply { mkdirs() }
             val rootDir = resolveActiveRootDir(context, customRootfsPathProvider())
+            val bridgedFolders = bridgedFoldersProvider()
             withContext(Dispatchers.IO) {
                 configureRootfsEnvironment(context, rootDir)
+                syncBridgedFoldersInRootfs(context, rootDir, bridgedFolders)
             }
 
-            val cmd = buildProotCommand(prootBin, rootDir, bridgedFoldersProvider())
+            val cmd = buildProotCommand(prootBin, rootDir, bridgedFolders)
             val pb = ProcessBuilder(cmd)
                 .redirectErrorStream(true)
             val env = pb.environment()
@@ -171,6 +175,7 @@ class ProotDebianBackend(
             prootStdin = proc.outputStream
             status = BackendStatus.CONNECTED
             currentCwdLabel = "~"
+            currentRawPwd = "/root"
             isCommandRunning = false
             isPtyActive = false
             rootDepth = 0
@@ -303,6 +308,7 @@ class ProotDebianBackend(
         if (colonIdx >= 0 && colonIdx + 1 < payload.length) {
             val rawPwd = payload.substring(colonIdx + 1).trim()
             if (rawPwd.isNotEmpty()) {
+                currentRawPwd = rawPwd
                 val formatted = formatProotCwd(rawPwd)
                 currentCwdLabel = formatted
                 onCwdChanged(formatted)
@@ -609,8 +615,113 @@ class ProotDebianBackend(
         }
     }
 
-    fun completeCommand(prefix: String): String =
-        fallbackBackend.completeCommand(prefix)
+    fun completeCommand(prefix: String): String {
+        if (!isUsingProot) return fallbackBackend.completeCommand(prefix)
+        return resolveTabCompletion(prefix).completedText
+    }
+
+    /**
+     * Handles the Tab key:
+     * - When a command or interactive TUI (`nano`, `node`, REPL) is running, forwards
+     *   a real `\t` (0x09) byte straight to the PTY `stdin`.
+     * - At the shell prompt, performs real bash-style completion against the live
+     *   Debian 13 filesystem, bridged Android folders, and PATH executables, printing
+     *   matching candidates when ambiguous.
+     */
+    suspend fun handleTabKey(currentText: String): String {
+        if (!isUsingProot) return fallbackBackend.completeCommand(currentText)
+        if (isCommandRunning) {
+            write("\t".toByteArray(Charsets.UTF_8))
+            return currentText
+        }
+        val result = withContext(Dispatchers.IO) { resolveTabCompletion(currentText) }
+        if (result.ambiguousCandidates.isNotEmpty() && result.completedText == currentText) {
+            emitPromptEcho("$currentText\n")
+            val line = result.ambiguousCandidates.joinToString("  ")
+            emitText("\u001B[36m$line\u001B[0m\n")
+        }
+        return result.completedText
+    }
+
+    private data class TabCompletionResult(
+        val completedText: String,
+        val ambiguousCandidates: List<String> = emptyList()
+    )
+
+    private fun resolveTabCompletion(input: String): TabCompletionResult {
+        val rootDir = resolveActiveRootDir(context, customRootfsPathProvider())
+        val lastSpace = input.lastIndexOfAny(charArrayOf(' ', '\t'))
+        val isCommandToken = lastSpace < 0
+        val head = if (isCommandToken) "" else input.substring(0, lastSpace + 1)
+        val token = if (isCommandToken) input else input.substring(lastSpace + 1)
+
+        if (!isCommandToken || token.contains('/') || token.startsWith('~') || token.startsWith('.')) {
+            val slashIdx = token.lastIndexOf('/')
+            val dirPart = if (slashIdx >= 0) token.substring(0, slashIdx + 1) else ""
+            val namePrefix = if (slashIdx >= 0) token.substring(slashIdx + 1) else token
+            val targetLinuxDir = when {
+                dirPart.isEmpty() -> currentRawPwd
+                dirPart.startsWith("~/") -> "/root/" + dirPart.removePrefix("~/")
+                dirPart == "~" -> "/root"
+                dirPart.startsWith("/") -> dirPart
+                else -> currentRawPwd.trimEnd('/') + "/" + dirPart
+            }
+            val hostDir = File(rootDir, targetLinuxDir.trimStart('/'))
+            val entries = runCatching { hostDir.listFiles()?.toList().orEmpty() }.getOrDefault(emptyList())
+                .filter { namePrefix.startsWith('.') || !it.name.startsWith('.') }
+
+            var matches = entries.filter { it.name.startsWith(namePrefix) }
+            if (matches.isEmpty() && namePrefix.isNotEmpty()) {
+                matches = entries.filter { it.name.startsWith(namePrefix, ignoreCase = true) }
+            }
+            if (matches.isEmpty()) return TabCompletionResult(input)
+
+            val sorted = matches.sortedBy { it.name.lowercase() }
+            if (sorted.size == 1) {
+                val entry = sorted.first()
+                val suffix = if (entry.isDirectory) "/" else " "
+                return TabCompletionResult(head + dirPart + entry.name + suffix)
+            }
+            val lcp = longestCommonPrefix(sorted.map { it.name })
+            val extended = if (lcp.length > namePrefix.length) head + dirPart + lcp else input
+            val labels = sorted.take(24).map { if (it.isDirectory) "${it.name}/" else it.name }
+            return TabCompletionResult(extended, labels)
+        }
+
+        // Command completion from shell builtins + real Debian PATH bins
+        val candidates = linkedSetOf<String>()
+        SHELL_BUILTINS.filter { it.startsWith(token, ignoreCase = true) }.forEach { candidates.add(it) }
+        val binDirs = listOf("usr/local/bin", "usr/bin", "bin", "usr/local/sbin", "usr/sbin", "sbin")
+        for (rel in binDirs) {
+            val dir = File(rootDir, rel)
+            val list = runCatching { dir.list() }.getOrNull() ?: continue
+            for (name in list) {
+                if (name.startsWith(token)) candidates.add(name)
+            }
+        }
+        if (candidates.isEmpty()) return TabCompletionResult(input)
+        val sorted = candidates.sorted()
+        if (sorted.size == 1) {
+            return TabCompletionResult(sorted.first() + " ")
+        }
+        val lcp = longestCommonPrefix(sorted)
+        val extended = if (lcp.length > token.length) lcp else input
+        return TabCompletionResult(extended, sorted.take(24))
+    }
+
+    private fun longestCommonPrefix(values: List<String>): String {
+        if (values.isEmpty()) return ""
+        var prefix = values.first()
+        for (i in 1 until values.size) {
+            val s = values[i]
+            var j = 0
+            val max = minOf(prefix.length, s.length)
+            while (j < max && prefix[j] == s[j]) j++
+            prefix = prefix.substring(0, j)
+            if (prefix.isEmpty()) break
+        }
+        return prefix
+    }
 
     override suspend fun resize(cols: Int, rows: Int) {
         if (!isUsingProot) fallbackBackend.resize(cols, rows)
@@ -653,28 +764,23 @@ class ProotDebianBackend(
             )
         )
 
-        val folderMappings = mapOf(
-            "Download" to Environment.DIRECTORY_DOWNLOADS,
-            "Downloads" to Environment.DIRECTORY_DOWNLOADS,
-            "Documents" to Environment.DIRECTORY_DOCUMENTS,
-            "Pictures" to Environment.DIRECTORY_PICTURES,
-            "Music" to Environment.DIRECTORY_MUSIC
-        )
-
+        val safResolver = SafBridgeResolver(context)
         val mountedTargets = mutableSetOf<String>()
         bridgedFolders.filter { it.isEnabled && it.hasPersistedPermission }.forEach { folder ->
-            val envType = folderMappings[folder.folderName] ?: return@forEach
-            val hostDir = Environment.getExternalStoragePublicDirectory(envType)
+            val hostDir = resolveReadableHostDir(safResolver, folder)
             if (hostDir != null && hostDir.exists() && hostDir.canRead()) {
                 val mntTarget = "/mnt/android/${folder.folderName}"
-                val homeTarget = "/root/android/${folder.folderName}"
+                val androidHomeTarget = "/root/android/${folder.folderName}"
+                val directHomeTarget = "/root/${folder.folderName}"
                 if (mountedTargets.add(mntTarget)) {
                     args.addAll(listOf("-b", "${hostDir.absolutePath}:$mntTarget"))
-                    args.addAll(listOf("-b", "${hostDir.absolutePath}:$homeTarget"))
+                    args.addAll(listOf("-b", "${hostDir.absolutePath}:$androidHomeTarget"))
+                    args.addAll(listOf("-b", "${hostDir.absolutePath}:$directHomeTarget"))
                 }
             }
         }
 
+        // Also bind any directly readable standard public folders into /mnt/android/
         listOf(
             "Download" to Environment.DIRECTORY_DOWNLOADS,
             "Documents" to Environment.DIRECTORY_DOCUMENTS,
@@ -739,6 +845,110 @@ class ProotDebianBackend(
             "su root",
             "su - root"
         )
+        private val SHELL_BUILTINS = listOf(
+            "apt", "bash", "cat", "cd", "chmod", "clear", "cp", "curl", "echo",
+            "exit", "export", "fastfetch", "find", "git", "grep", "ls", "mkdir",
+            "mv", "nano", "node", "npm", "ps", "pwd", "python3", "rm", "sh", "sudo", "top"
+        )
+        private val FOLDER_ENV_MAP = mapOf(
+            "Download" to Environment.DIRECTORY_DOWNLOADS,
+            "Downloads" to Environment.DIRECTORY_DOWNLOADS,
+            "Documents" to Environment.DIRECTORY_DOCUMENTS,
+            "Pictures" to Environment.DIRECTORY_PICTURES,
+            "Music" to Environment.DIRECTORY_MUSIC
+        )
+
+        private fun resolveReadableHostDir(safResolver: SafBridgeResolver, folder: BridgedFolder): File? {
+            val fromUri = safResolver.resolveHostDirFromTreeUri(folder.treeUri)
+            if (fromUri != null && fromUri.exists() && fromUri.canRead()) return fromUri
+            val envType = FOLDER_ENV_MAP[folder.folderName] ?: return null
+            val std = Environment.getExternalStoragePublicDirectory(envType)
+            return if (std != null && std.exists() && std.canRead()) std else null
+        }
+
+        private fun isSymlink(file: File): Boolean = runCatching {
+            OsConstants.S_ISLNK(Os.lstat(file.absolutePath).st_mode)
+        }.getOrDefault(false)
+
+        private fun ensureSymlink(link: File, targetPath: String) {
+            runCatching {
+                link.parentFile?.mkdirs()
+                if (isSymlink(link)) {
+                    val curTarget = runCatching { Os.readlink(link.absolutePath) }.getOrNull()
+                    if (curTarget == targetPath) return
+                    link.delete()
+                } else if (link.exists()) {
+                    // Do not delete a non-empty real directory containing user files
+                    if (link.isDirectory && link.list()?.isNotEmpty() == true) return
+                    link.delete()
+                }
+                Os.symlink(targetPath, link.absolutePath)
+            }
+        }
+
+        private fun removeSymlinkIfOurs(link: File, expectedTargetPrefix: String) {
+            runCatching {
+                if (isSymlink(link)) {
+                    val target = runCatching { Os.readlink(link.absolutePath) }.getOrNull().orEmpty()
+                    if (target.startsWith(expectedTargetPrefix)) {
+                        link.delete()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Ensures connected Android File Bridge folders always appear directly in `ls`
+         * inside `~` (`/root/<Folder>`), `~/android/<Folder>`, and `/mnt/android/<Folder>`
+         * so `ls` and `cd <Folder>` work immediately. Mirrors accessible SAF files when
+         * Android scoped storage blocks direct POSIX bind mounts.
+         */
+        fun syncBridgedFoldersInRootfs(
+            context: Context,
+            rootDir: File,
+            bridgedFolders: List<BridgedFolder>
+        ): List<String> {
+            if (!rootDir.exists() || !rootDir.isDirectory) return emptyList()
+            val safResolver = SafBridgeResolver(context)
+            val mntAndroidDir = File(rootDir, "mnt/android").apply { mkdirs() }
+            val homeDir = File(rootDir, "root").apply { mkdirs() }
+            val homeAndroidDir = File(homeDir, "android").apply { mkdirs() }
+            val syncedNames = mutableListOf<String>()
+
+            bridgedFolders.forEach { folder ->
+                val name = folder.folderName
+                val mntTarget = File(mntAndroidDir, name)
+                val homeAndroidEntry = File(homeAndroidDir, name)
+                val homeDirectEntry = File(homeDir, name)
+                val mntLinuxPath = "/mnt/android/$name"
+
+                if (folder.isEnabled && folder.hasPersistedPermission) {
+                    val readableHost = resolveReadableHostDir(safResolver, folder)
+                    if (readableHost != null) {
+                        // Direct PRoot bind targets must be directories (remove symlink if previously created)
+                        if (isSymlink(homeAndroidEntry)) homeAndroidEntry.delete()
+                        if (isSymlink(homeDirectEntry)) homeDirectEntry.delete()
+                        mntTarget.mkdirs()
+                        homeAndroidEntry.mkdirs()
+                        homeDirectEntry.mkdirs()
+                    } else {
+                        // Scoped storage fallback: mirror accessible SAF files into /mnt/android/<Folder>
+                        // and expose symlinks at ~/<Folder> and ~/android/<Folder>
+                        mntTarget.mkdirs()
+                        folder.treeUri?.let { uriStr ->
+                            safResolver.syncFolderToRootfs(uriStr, mntTarget)
+                        }
+                        ensureSymlink(homeAndroidEntry, mntLinuxPath)
+                        ensureSymlink(homeDirectEntry, mntLinuxPath)
+                    }
+                    syncedNames.add(name)
+                } else {
+                    removeSymlinkIfOurs(homeAndroidEntry, "/mnt/android/")
+                    removeSymlinkIfOurs(homeDirectEntry, "/mnt/android/")
+                }
+            }
+            return syncedNames
+        }
 
         /**
          * Configures DNS (`etc/resolv.conf`), loopback (`etc/hosts`), Debian 13 APT

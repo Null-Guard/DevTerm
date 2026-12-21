@@ -10,9 +10,11 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,12 +36,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.HighlightAlt
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
@@ -47,6 +57,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -78,11 +89,16 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -90,8 +106,11 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.example.data.CursorStyle
 import com.example.ui.TerminalSessionUi
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -108,6 +127,7 @@ private val EXTRA_KEYS = listOf(
     "Copy", "Paste"
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TerminalScreen(
     sessions: List<TerminalSessionUi>,
@@ -136,6 +156,7 @@ fun TerminalScreen(
 ) {
     val termTheme = LocalTerminalTheme.current
     val context = LocalContext.current
+    val density = LocalDensity.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val activeSession = sessions.firstOrNull { it.id == activeTabId } ?: sessions.firstOrNull()
     val isRunningJob = activeSession?.hasRunningJob == true
@@ -144,10 +165,25 @@ fun TerminalScreen(
     val focusRequester = remember { FocusRequester() }
     var renameTarget by remember { mutableStateOf<TerminalSessionUi?>(null) }
     var wasRunningJob by remember { mutableStateOf(false) }
+    var showContextMenu by remember { mutableStateOf(false) }
+    var contextMenuOffset by remember { mutableStateOf(Offset.Zero) }
+    var isSelectionMode by remember { mutableStateOf(false) }
 
     val activateTerminalInput: () -> Unit = {
-        runCatching { focusRequester.requestFocus() }
-        keyboardController?.show()
+        if (!isSelectionMode) {
+            runCatching { focusRequester.requestFocus() }
+            keyboardController?.show()
+        }
+    }
+
+    val copyToClipboard: (String, String) -> Unit = { label, text ->
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    val readClipboardText: () -> String = {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
     }
 
     val snapshot = activeSession?.screenSnapshot ?: remember { TerminalScreenSnapshot() }
@@ -230,11 +266,26 @@ fun TerminalScreen(
             }
         }
 
-        // Full-screen terminal viewport with pinch-to-zoom font scaling
+        // Full-screen terminal viewport with pinch-to-zoom, right-click & long-press menu
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                val firstChange = event.changes.firstOrNull()
+                                if (firstChange != null) {
+                                    contextMenuOffset = firstChange.position
+                                    showContextMenu = true
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        }
+                    }
+                }
                 .pointerInput(fontSizeSp) {
                     detectTransformGestures { _, _, zoom, _ ->
                         if (kotlin.math.abs(zoom - 1f) > 0.02f) {
@@ -242,10 +293,13 @@ fun TerminalScreen(
                         }
                     }
                 }
-                .clickable(
+                .combinedClickable(
                     interactionSource = null,
                     indication = null,
-                    onClick = activateTerminalInput
+                    onClick = activateTerminalInput,
+                    onLongClick = {
+                        showContextMenu = true
+                    }
                 )
         ) {
             val inlinePromptActive = isRunningJob && !snapshot.endsWithNewline && parsedOutput.isNotEmpty()
@@ -268,26 +322,42 @@ fun TerminalScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(scrollState)
-                    .clickable(
-                        interactionSource = null,
-                        indication = null,
-                        onClick = activateTerminalInput
+                    .then(
+                        if (!isSelectionMode) {
+                            Modifier.combinedClickable(
+                                interactionSource = null,
+                                indication = null,
+                                onClick = activateTerminalInput,
+                                onLongClick = { showContextMenu = true }
+                            )
+                        } else {
+                            Modifier
+                        }
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 if (historyText != null && historyText.isNotEmpty()) {
-                    Text(
-                        text = historyText,
-                        style = TextStyle(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp * 1.42f).sp,
-                            color = termTheme.foreground
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("terminal_output_text")
-                    )
+                    val outputComposable: @Composable () -> Unit = {
+                        Text(
+                            text = historyText,
+                            style = TextStyle(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp * 1.42f).sp,
+                                color = termTheme.foreground
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("terminal_output_text")
+                        )
+                    }
+                    if (isSelectionMode) {
+                        SelectionContainer {
+                            outputComposable()
+                        }
+                    } else {
+                        outputComposable()
+                    }
                 }
 
                 // Keep interactive input & blinking cursor active both when idle and while commands run;
@@ -431,6 +501,10 @@ fun TerminalScreen(
                             .onPreviewKeyEvent { event ->
                                 if (event.type == KeyEventType.KeyDown) {
                                     when (event.key) {
+                                        Key.Tab -> {
+                                            onExtraKey("Tab")
+                                            true
+                                        }
                                         Key.DirectionUp -> {
                                             onExtraKey("↑")
                                             true
@@ -495,6 +569,160 @@ fun TerminalScreen(
                     )
                 }
             }
+
+            // Compact floating pill while text selection mode is active
+            if (isSelectionMode) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = SurfaceElevated2,
+                    border = BorderStroke(1.dp, termTheme.accent.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            isSelectionMode = false
+                            runCatching { focusRequester.requestFocus() }
+                            keyboardController?.show()
+                        }
+                        .testTag("exit_selection_mode_pill")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.HighlightAlt,
+                            contentDescription = null,
+                            tint = termTheme.accent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Select text · Done",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = TextPrimary
+                        )
+                    }
+                }
+            }
+
+            // Right-click & long-press terminal context menu anchored at cursor/press position
+            Box(
+                modifier = Modifier.offset {
+                    val x = contextMenuOffset.x.roundToInt().coerceAtLeast(with(density) { 12.dp.roundToPx() })
+                    val y = contextMenuOffset.y.roundToInt().coerceAtLeast(with(density) { 12.dp.roundToPx() })
+                    IntOffset(x, y)
+                }
+            ) {
+                DropdownMenu(
+                    expanded = showContextMenu,
+                    onDismissRequest = { showContextMenu = false },
+                    containerColor = SurfaceElevated2,
+                    modifier = Modifier
+                        .border(0.8.dp, termTheme.border, RoundedCornerShape(10.dp))
+                        .testTag("terminal_context_menu")
+                ) {
+                val hasInputSelection = currentInput.selection.length > 0
+                val hasInputText = currentInput.text.isNotEmpty()
+                val clipboardText = readClipboardText()
+
+                TerminalContextMenuItem(
+                    label = if (isSelectionMode) "Exit Selection" else "Select Text",
+                    icon = Icons.Outlined.HighlightAlt,
+                    tint = termTheme.accent,
+                    onClick = {
+                        showContextMenu = false
+                        isSelectionMode = !isSelectionMode
+                        if (!isSelectionMode) {
+                            runCatching { focusRequester.requestFocus() }
+                            keyboardController?.show()
+                        }
+                    }
+                )
+                TerminalContextMenuItem(
+                    label = if (hasInputSelection) "Copy Selection" else "Copy Output",
+                    icon = Icons.Outlined.ContentCopy,
+                    onClick = {
+                        showContextMenu = false
+                        val copied = if (hasInputSelection) {
+                            val start = currentInput.selection.min.coerceIn(0, currentInput.text.length)
+                            val end = currentInput.selection.max.coerceIn(start, currentInput.text.length)
+                            currentInput.text.substring(start, end)
+                        } else {
+                            snapshot.toPlainText()
+                        }
+                        if (copied.isNotEmpty()) {
+                            copyToClipboard("DebTerm", copied)
+                        }
+                    }
+                )
+                TerminalContextMenuItem(
+                    label = "Cut",
+                    icon = Icons.Outlined.ContentCut,
+                    enabled = hasInputText,
+                    onClick = {
+                        showContextMenu = false
+                        if (hasInputSelection) {
+                            val start = currentInput.selection.min.coerceIn(0, currentInput.text.length)
+                            val end = currentInput.selection.max.coerceIn(start, currentInput.text.length)
+                            copyToClipboard("DebTerm", currentInput.text.substring(start, end))
+                            val remaining = currentInput.text.removeRange(start, end)
+                            onInputChange(TextFieldValue(remaining, TextRange(start)))
+                        } else if (hasInputText) {
+                            copyToClipboard("DebTerm", currentInput.text)
+                            onInputChange(TextFieldValue("", TextRange(0)))
+                        }
+                        runCatching { focusRequester.requestFocus() }
+                    }
+                )
+                TerminalContextMenuItem(
+                    label = "Paste",
+                    icon = Icons.Outlined.ContentPaste,
+                    enabled = clipboardText.isNotEmpty(),
+                    onClick = {
+                        showContextMenu = false
+                        if (clipboardText.isNotEmpty()) {
+                            isSelectionMode = false
+                            onPasteText(clipboardText)
+                            runCatching { focusRequester.requestFocus() }
+                            keyboardController?.show()
+                        }
+                    }
+                )
+                TerminalContextMenuItem(
+                    label = "Select All",
+                    icon = Icons.Outlined.SelectAll,
+                    onClick = {
+                        showContextMenu = false
+                        if (hasInputText) {
+                            onInputChange(currentInput.copy(selection = TextRange(0, currentInput.text.length)))
+                            runCatching { focusRequester.requestFocus() }
+                            keyboardController?.show()
+                        } else {
+                            isSelectionMode = true
+                            val allOut = snapshot.toPlainText()
+                            if (allOut.isNotEmpty()) {
+                                copyToClipboard("DebTerm output", allOut)
+                            }
+                        }
+                    }
+                )
+                HorizontalDivider(color = termTheme.border, thickness = 0.5.dp)
+                TerminalContextMenuItem(
+                    label = "Clear Screen",
+                    icon = Icons.Outlined.CleaningServices,
+                    onClick = {
+                        showContextMenu = false
+                        isSelectionMode = false
+                        onExtraKey("Clear")
+                    }
+                )
+                }
+            }
         }
 
         // Sticky Extra-Keys Toolbar pinned above the software keyboard
@@ -530,6 +758,39 @@ fun TerminalScreen(
             }
         )
     }
+}
+
+@Composable
+private fun TerminalContextMenuItem(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean = true,
+    tint: Color = TextPrimary,
+    onClick: () -> Unit
+) {
+    DropdownMenuItem(
+        text = {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium
+                ),
+                color = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.5f)
+            )
+        },
+        leadingIcon = {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (enabled) tint else TextMuted.copy(alpha = 0.4f),
+                modifier = Modifier.size(16.dp)
+            )
+        },
+        enabled = enabled,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+    )
 }
 
 @Composable

@@ -56,6 +56,8 @@ data class ServiceRuntimeStatus(
     val isBatterySaverPaused: Boolean = false,
     val lastLockError: String? = null,
     val lastLockCheckMs: Long = 0L,
+    val runningJobCount: Int = 0,
+    val runningJobLabel: String? = null,
     val activeServices: List<String> = emptyList(),
     val stopReason: String? = null
 )
@@ -73,6 +75,8 @@ class DebianBackgroundService : Service() {
     private var batteryThresholdPercent: Int = 15
     private var activeMode: BackgroundMode = BackgroundMode.KEEP_ALIVE
     private var activeSessions: Int = 1
+    private var runningJobCount: Int = 0
+    private var runningJobLabel: String? = null
     private var wakeLockRequested: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -129,7 +133,15 @@ class DebianBackgroundService : Service() {
                 return START_STICKY
             }
             ACTION_UPDATE_META -> {
-                activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, SessionRegistry.sessionCount())
+                if (intent.hasExtra(EXTRA_SESSION_COUNT)) {
+                    activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, SessionRegistry.sessionCount())
+                }
+                if (intent.hasExtra(EXTRA_RUNNING_JOB_COUNT)) {
+                    runningJobCount = intent.getIntExtra(EXTRA_RUNNING_JOB_COUNT, 0).coerceAtLeast(0)
+                    runningJobLabel = if (runningJobCount > 0) {
+                        intent.getStringExtra(EXTRA_RUNNING_JOB_LABEL)?.takeIf { it.isNotBlank() }
+                    } else null
+                }
                 if (intent.hasExtra(EXTRA_BATTERY_THRESHOLD)) {
                     batteryThresholdPercent = intent.getIntExtra(EXTRA_BATTERY_THRESHOLD, batteryThresholdPercent)
                 }
@@ -388,7 +400,7 @@ class DebianBackgroundService : Service() {
     }
 
     private fun currentNotifSignature(): String =
-        "${wakeLock?.isHeld == true}:${wifiLock?.isHeld == true}:${activeMode.id}:$activeSessions"
+        "${wakeLock?.isHeld == true}:${wifiLock?.isHeld == true}:${activeMode.id}:$activeSessions:$runningJobCount:${runningJobLabel.orEmpty()}"
 
     private fun ensurePersistentNotificationVisible() {
         if (isManuallyStopping) return
@@ -451,6 +463,8 @@ class DebianBackgroundService : Service() {
             isBatterySaverPaused = pausedForEco,
             lastLockError = lastLockError,
             lastLockCheckMs = System.currentTimeMillis(),
+            runningJobCount = runningJobCount,
+            runningJobLabel = runningJobLabel,
             activeServices = servicesList,
             stopReason = stopReason
         )
@@ -540,18 +554,33 @@ class DebianBackgroundService : Service() {
         )
 
         val count = activeSessions.coerceAtLeast(1)
+        val hasRunningJob = runningJobCount > 0
+        val title = when {
+            runningJobCount == 1 && !runningJobLabel.isNullOrBlank() ->
+                "DebTerm · Running: ${runningJobLabel!!.take(26)}"
+            runningJobCount > 1 ->
+                "DebTerm · Running $runningJobCount commands"
+            hasRunningJob ->
+                "DebTerm · Command running"
+            else ->
+                getString(R.string.notification_title)
+        }
         val subtitle = buildString {
-            append("$count active session${if (count == 1) "" else "s"}")
+            if (hasRunningJob) {
+                append("● Active process · ")
+            }
+            append("$count session${if (count == 1) "" else "s"}")
             append(" · ")
             append(if (activeMode == BackgroundMode.ECO) "Eco Mode" else "Keep Alive")
             if (wakeLock?.isHeld == true) append(" · WakeLock")
             if (wifiLock?.isHeld == true) append("+WiFi")
         }
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_terminal)
-            .setContentTitle(getString(R.string.notification_title))
+            .setContentTitle(title)
             .setContentText(subtitle)
+            .setSubText(if (hasRunningJob) "RUNNING" else "IDLE")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -560,10 +589,12 @@ class DebianBackgroundService : Service() {
             .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setProgress(0, 0, hasRunningJob)
             .setContentIntent(openPending)
             .setDeleteIntent(repostPending)
             .addAction(0, getString(R.string.notification_action_open), openPending)
-            .build()
+
+        val notification = builder.build()
 
         lastNotifSignature = currentNotifSignature()
         notification.flags = notification.flags or
@@ -585,6 +616,8 @@ class DebianBackgroundService : Service() {
         const val ACTION_UPDATE_META = "com.example.action.UPDATE_DEBIAN_META"
         const val ACTION_TEST_NOTIFICATION = "com.example.action.TEST_NOTIFICATION"
         const val EXTRA_SESSION_COUNT = "extra_session_count"
+        const val EXTRA_RUNNING_JOB_COUNT = "extra_running_job_count"
+        const val EXTRA_RUNNING_JOB_LABEL = "extra_running_job_label"
         const val EXTRA_BATTERY_THRESHOLD = "extra_battery_threshold"
         const val EXTRA_MODE = "extra_mode"
         const val EXTRA_WAKELOCK = "extra_wakelock"
@@ -658,6 +691,26 @@ class DebianBackgroundService : Service() {
             val intent = Intent(context, DebianBackgroundService::class.java).apply {
                 action = ACTION_UPDATE_META
                 putExtra(EXTRA_SESSION_COUNT, count.coerceAtLeast(1))
+            }
+            runCatching { context.startService(intent) }
+        }
+
+        fun onRunningJobsChanged(context: Context, runningCount: Int, activeJobLabel: String?) {
+            val svc = activeInstance
+            if (svc != null) {
+                svc.runningJobCount = runningCount.coerceAtLeast(0)
+                svc.runningJobLabel = if (runningCount > 0) activeJobLabel?.takeIf { it.isNotBlank() } else null
+                svc.notifyUpdate()
+                svc.updateRuntimeState(isRunning = true, pausedForEco = svc.isEcoPaused())
+                return
+            }
+            if (!_runtimeStatus.value.isRunning) return
+            val intent = Intent(context, DebianBackgroundService::class.java).apply {
+                action = ACTION_UPDATE_META
+                putExtra(EXTRA_RUNNING_JOB_COUNT, runningCount.coerceAtLeast(0))
+                if (runningCount > 0 && !activeJobLabel.isNullOrBlank()) {
+                    putExtra(EXTRA_RUNNING_JOB_LABEL, activeJobLabel)
+                }
             }
             runCatching { context.startService(intent) }
         }
