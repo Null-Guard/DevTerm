@@ -219,8 +219,23 @@ class CurlClient(
                 val targetFile: File? = when {
                     outputPath != null -> resolveLocalFile(outputPath, currentDir)
                     remoteName -> {
-                        val name = url.substringBefore('?').substringBefore('#').substringAfterLast('/').ifBlank { "index.html" }
-                        File(currentDir, name)
+                        val rawLeaf = url
+                            .substringBefore('?')
+                            .substringBefore('#')
+                            .substringAfterLast('/')
+                            .replace('\\', '_')
+                        val safeName = if (
+                            rawLeaf.isBlank() ||
+                            rawLeaf == "." ||
+                            rawLeaf == ".." ||
+                            rawLeaf.startsWith(".") ||
+                            rawLeaf.contains('/')
+                        ) {
+                            "index.html"
+                        } else {
+                            rawLeaf
+                        }
+                        File(currentDir, safeName)
                     }
                     else -> null
                 }

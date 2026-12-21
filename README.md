@@ -1,6 +1,6 @@
 <div align="center">
 
-# DebTerm
+# DevTerm
 
 **Real Debian 13 (`trixie`, `arm64`) PRoot terminal for Android — built for 24/7 background execution.**
 
@@ -13,7 +13,7 @@ No root. No bloated VM image. No mock shell. Just native Jetpack Compose speed o
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square)
 
-[Features](#-features) · [Architecture](#-architecture) · [Getting Started](#-getting-started) · [24/7 Background](#-247-background-persistence) · [Building](#-building-from-source) · [Releases](#-automated-releases) · [License](#-license)
+[Screenshots](#-screenshots) · [Features](#-features) · [Architecture](#-architecture) · [Getting Started](#-getting-started) · [24/7 Background](#-247-background-persistence) · [Building](#-building-from-source) · [Releases](#-automated-releases) · [License](#-license)
 
 </div>
 
@@ -21,7 +21,15 @@ No root. No bloated VM image. No mock shell. Just native Jetpack Compose speed o
 
 ## Overview
 
-**DebTerm** runs a real **Debian 13 (`trixie`, `arm64`)** userspace directly on your Android phone using bundled **PRoot** binaries (`libproot.so`, `libproot-loader.so`, `libandroid-shmem.so`, `libtalloc.so.2`). Unlike simulated terminal apps or heavy virtual machines, DebTerm executes genuine ELF binaries, `apt`, `bash`, `node`, `nano`, `fastfetch`, and long-running servers directly on your device—and keeps every session alive inside a dedicated foreground service when you minimize the app, lock the screen, or swipe it from Recents.
+**DevTerm** *(Android app label: **DebTerm**)* runs a real **Debian 13 (`trixie`, `arm64`)** userspace directly on your Android phone using bundled **PRoot** binaries (`libproot.so`, `libproot-loader.so`, `libandroid-shmem.so`, `libtalloc.so.2`). Unlike simulated terminal apps or heavy virtual machines, DevTerm executes genuine ELF binaries, `apt`, `bash`, `node`, `nano`, `fastfetch`, and long-running servers directly on your device—and keeps every session alive inside a dedicated foreground service when you minimize the app, lock the screen, or swipe it from Recents.
+
+---
+
+## 📸 Screenshots
+
+| `fastfetch` on Debian 13 (`trixie`, `arm64`) | `openclaw onboard` interactive session |
+| :---: | :---: |
+| *Add screenshot here*<!-- Replace with: ![fastfetch](docs/screenshots/fastfetch.png) --> | *Add screenshot here*<!-- Replace with: ![openclaw onboard](docs/screenshots/openclaw-onboard.png) --> |
 
 ---
 
@@ -45,6 +53,11 @@ No root. No bloated VM image. No mock shell. Just native Jetpack Compose speed o
 - **Clean dark Material 3 interface** with customizable themes (`OLED Black` default), font size, and cursor style (`Block`, `Underline`, `Bar`).
 - **Android File Bridge (SAF)** — grant persisted Storage Access Framework permissions for `Downloads`, `Documents`, `Pictures`, and `Music` mapped cleanly under `/mnt/android/<folder>` (`~/android/<folder>`).
 - **Real system telemetry** — displays actual device/process RAM, foreground service uptime, boot trigger status, and live permission checks.
+
+### Limitations
+- `sudo` runs via PRoot `-0` (simulated root inside the Debian userspace, **not** Android host root).
+- Native `systemd` / `systemctl` is not available inside PRoot — use `pm2`, `supervisord`, or startup scripts in `~/.startup.sh` for background daemons like **OpenClaw**.
+- Docker daemon (`dockerd`) is not supported inside PRoot (requires a full Linux kernel or VM).
 
 ---
 
@@ -181,6 +194,8 @@ KEY_PASSWORD=your_key_password \
 
 Releases are published via `.github/workflows/release-apk.yml` (`workflow_dispatch`) and produce clean, conventional-commit release titles with GitHub's **`Latest`** badge, attached APKs, and SHA-256 checksums.
 
+> **First public release:** Run the workflow with `bump: custom` and `custom_version: 1.0.0` to start cleanly at **`v1.0.0`**. It creates a full published GitHub Release (not just a bare git tag) marked as **`Latest`**.
+
 ### Workflow Inputs
 | Input | Description | Default |
 | :--- | :--- | :--- |
@@ -206,6 +221,16 @@ Add these repository secrets for seamless in-place APK upgrades across releases 
 ## 📄 License
 
 MIT License - see [LICENSE](LICENSE) for details.
+
+### Third-Party Native Binaries
+
+The MIT License applies to DevTerm's (`DebTerm`) original Kotlin/Compose source code in this repository. The bundled prebuilt `arm64-v8a` native binaries sourced from Termux remain under their respective upstream licenses:
+
+| Binary | Project | License |
+| :--- | :--- | :--- |
+| `libproot.so`, `libproot-loader.so` | [`proot`](https://github.com/termux/proot) | **GPL-2.0** |
+| `libtalloc.so.2` | `talloc` | **GPL-3.0** |
+| `libandroid-shmem.so` | `libandroid-shmem` | **BSD-style / upstream license** |
 
 ---
 

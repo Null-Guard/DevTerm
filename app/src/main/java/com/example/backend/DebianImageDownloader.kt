@@ -60,8 +60,17 @@ class DebianImageDownloader(
 
     fun getImagesDir(): File = File(context.filesDir, "debian_images").apply { mkdirs() }
 
-    fun getTargetFile(fileName: String = "debian-arm64-rootfs.tar.xz"): File =
-        File(getImagesDir(), fileName)
+    fun getTargetFile(fileName: String = "debian-arm64-rootfs.tar.xz"): File {
+        val imagesDir = getImagesDir()
+        val sanitized = sanitizeArchiveLeafName(fileName, "debian-arm64-rootfs.tar.xz")
+        val candidate = File(imagesDir, sanitized)
+        val baseCanonical = imagesDir.canonicalPath
+        val targetCanonical = candidate.canonicalPath
+        require(targetCanonical.startsWith("$baseCanonical${File.separator}")) {
+            "Invalid archive path outside images directory."
+        }
+        return candidate
+    }
 
     /**
      * Resolves official Linux Containers directory URLs (e.g.
@@ -144,7 +153,21 @@ class DebianImageDownloader(
         try {
             onProgress(ImageDownloadProgress(stage = ImageStage.DOWNLOADING, progress = 0f))
 
-            val target = resolveDownloadTarget(url)
+            val trimmedUrl = url.trim()
+            require(
+                trimmedUrl.startsWith("https://", ignoreCase = true) ||
+                    trimmedUrl.startsWith("http://", ignoreCase = true)
+            ) {
+                "Only http:// and https:// URLs are supported for rootfs downloads."
+            }
+
+            val target = resolveDownloadTarget(trimmedUrl)
+            require(
+                target.tarballUrl.startsWith("https://", ignoreCase = true) ||
+                    target.tarballUrl.startsWith("http://", ignoreCase = true)
+            ) {
+                "Resolved rootfs URL must use http:// or https://."
+            }
             val fileName = safeFileNameFromUrl(target.tarballUrl)
             val targetFile = getTargetFile(fileName)
             val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
@@ -324,10 +347,10 @@ class DebianImageDownloader(
         onProgress: (ImageDownloadProgress) -> Unit
     ): Result<ResolvedImageResult> = withContext(Dispatchers.IO) {
         try {
-            val safeName = displayName
-                .substringAfterLast('/')
-                .replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                .ifBlank { "debian-trixie-arm64-rootfs.tar.xz" }
+            val safeName = sanitizeArchiveLeafName(
+                displayName.substringAfterLast('/'),
+                "debian-trixie-arm64-rootfs.tar.xz"
+            )
             val targetFile = getTargetFile(safeName)
             val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
 
@@ -474,7 +497,26 @@ class DebianImageDownloader(
     private fun safeFileNameFromUrl(url: String): String = when {
         url.contains("trixie", ignoreCase = true) -> "debian-trixie-arm64-rootfs.tar.xz"
         url.contains("bookworm", ignoreCase = true) -> "debian-bookworm-arm64-rootfs.tar.xz"
-        else -> url.substringAfterLast('/').substringBefore('?').ifBlank { "debian-arm64-rootfs.tar.xz" }
+        else -> {
+            val rawLeaf = url
+                .substringBefore('#')
+                .substringBefore('?')
+                .substringAfterLast('/')
+            sanitizeArchiveLeafName(rawLeaf, "debian-arm64-rootfs.tar.xz")
+        }
+    }
+
+    private fun sanitizeArchiveLeafName(raw: String, fallback: String): String {
+        val cleaned = raw
+            .replace('\\', '_')
+            .substringAfterLast('/')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .take(120)
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == ".." || cleaned.startsWith(".")) {
+            fallback
+        } else {
+            cleaned
+        }
     }
 
     private fun labelFromUrl(url: String): String = when {

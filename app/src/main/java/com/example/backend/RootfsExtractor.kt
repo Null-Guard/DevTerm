@@ -170,7 +170,7 @@ class RootfsExtractor(
                                                 }.getOrDefault(false)
                                                 if (linked) {
                                                     hardlinksCount++
-                                                } else if (targetFile.isFile) {
+                                                } else if (!isSymlink(targetFile) && targetFile.isFile) {
                                                     targetFile.copyTo(outFile, overwrite = true)
                                                     applyFileMode(outFile, cleanName, rawMode)
                                                     filesCount++
@@ -234,7 +234,7 @@ class RootfsExtractor(
                         }.getOrDefault(false)
                         if (linked) {
                             hardlinksCount++
-                        } else if (hl.targetFile.isFile) {
+                        } else if (!isSymlink(hl.targetFile) && hl.targetFile.isFile) {
                             hl.targetFile.copyTo(hl.outFile, overwrite = true)
                             applyFileMode(hl.outFile, hl.cleanName, hl.rawMode)
                             filesCount++

@@ -395,11 +395,36 @@ class DebianAptClient(
     suspend fun fetchDebPackage(pkg: DebianPackageInfo, onLine: suspend (String) -> Unit): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             require(pkg.filename.isNotBlank()) { "No downloadable .deb Filename listed for ${pkg.name}." }
-            val cleanFilename = pkg.filename.trimStart('/')
+            val cleanFilename = pkg.filename.trim().trimStart('/')
+            require(
+                !cleanFilename.contains('\\') &&
+                    !cleanFilename.contains('?') &&
+                    !cleanFilename.contains('#') &&
+                    cleanFilename.none { it.isWhitespace() } &&
+                    cleanFilename.split('/').none { it == ".." || it == "." || it.isEmpty() }
+            ) {
+                "Invalid package Filename path for ${pkg.name}."
+            }
             val effectiveMirror = resolveMirrorBaseForFilename(cleanFilename, pkg.mirrorBase)
+            require(
+                effectiveMirror.startsWith("https://", ignoreCase = true) ||
+                    effectiveMirror.startsWith("http://", ignoreCase = true)
+            ) {
+                "Invalid APT mirror URL scheme."
+            }
             val url = "${effectiveMirror.trimEnd('/')}/$cleanFilename"
-            val outFile = File(aptCacheDir, cleanFilename.substringAfterLast('/'))
-            val tmpFile = File(aptCacheDir, "${outFile.name}.part")
+            val leafName = cleanFilename
+                .substringAfterLast('/')
+                .replace(Regex("[^a-zA-Z0-9._+-]"), "_")
+            require(leafName.isNotBlank() && leafName != "." && leafName != ".." && !leafName.startsWith(".")) {
+                "Invalid .deb filename for ${pkg.name}."
+            }
+            val cacheDir = aptCacheDir
+            val outFile = File(cacheDir, leafName)
+            require(outFile.canonicalPath.startsWith("${cacheDir.canonicalPath}${File.separator}")) {
+                "Refusing to write package outside apt cache directory."
+            }
+            val tmpFile = File(cacheDir, "${outFile.name}.part")
             onLine("\u001B[36mGet:\u001B[0m $url")
             val req = Request.Builder()
                 .url(url)
