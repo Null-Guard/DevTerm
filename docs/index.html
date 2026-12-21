@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DevTerm — Real Debian 13 PRoot Terminal for Android</title>
   <meta name="description" content="Real Debian 13 (trixie, arm64) PRoot terminal for Android — built with Jetpack Compose for 24/7 background sessions, full PTY & ANSI support, Android file bridge, and AI agents like OpenClaw. No root required." />
+  <meta name="theme-color" content="#070a0d" />
+  <link rel="icon" type="image/x-icon" href="favicon.ico" />
+  <link rel="icon" type="image/png" sizes="192x192" href="favicon.png" />
+  <link rel="apple-touch-icon" sizes="192x192" href="favicon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -100,14 +104,19 @@
       width: 32px;
       height: 32px;
       border-radius: 9px;
-      background: #0d1512;
+      background: #0d1117;
       border: 1px solid var(--accent-border);
       display: grid;
       place-items: center;
-      font-family: var(--font-mono);
-      font-size: 0.85rem;
-      font-weight: 600;
-      color: var(--accent-bright);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .brand-icon img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
     }
 
     .nav-links {
@@ -475,24 +484,44 @@
     }
 
     .shot-fallback {
-      padding: 20px;
-      text-align: center;
+      width: 100%;
+      height: 100%;
+      padding: 18px 16px;
+      text-align: left;
       display: flex;
       flex-direction: column;
-      align-items: center;
-      gap: 10px;
+      justify-content: space-between;
       color: var(--muted);
-    }
-
-    .shot-fallback code {
       font-family: var(--font-mono);
       font-size: 0.72rem;
+      line-height: 1.5;
+      background: radial-gradient(circle at top right, rgba(16, 185, 129, 0.08), transparent 60%), #06080b;
+    }
+
+    .shot-mini-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.68rem;
+      color: var(--dim);
+    }
+
+    .shot-mini-pill {
       color: var(--accent-bright);
       background: var(--accent-soft);
       border: 1px solid var(--accent-border);
-      padding: 4px 9px;
-      border-radius: 6px;
-      word-break: break-all;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 0.64rem;
+    }
+
+    .shot-mini-pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #dbe4ee;
+      margin: 14px 0 auto;
     }
 
     .shot-caption {
@@ -635,7 +664,7 @@
   <header>
     <div class="wrap nav">
       <a class="brand" href="#">
-        <span class="brand-icon">&gt;_</span>
+        <span class="brand-icon"><img src="favicon.png" alt="DevTerm icon" /></span>
         <span>DevTerm</span>
       </a>
       <nav class="nav-links">
@@ -764,7 +793,7 @@ Installing: fastfetch, nano, nodejs
           <div class="card">
             <div class="card-icon">∞</div>
             <h3>24/7 Background Service</h3>
-            <p>All sessions live inside <code>DebianBackgroundService</code> (<code>START_STICKY</code>) with a silent notification, <code>PARTIAL_WAKE_LOCK</code>, and Wi-Fi lock so swiping Recents won't kill your work.</p>
+            <p>All sessions live inside <code>DebianBackgroundService</code> (<code>START_STICKY</code>) with a non-dismissible status notification, live running-command indicator, <code>PARTIAL_WAKE_LOCK</code>, and Wi-Fi lock.</p>
           </div>
           <div class="card">
             <div class="card-icon">⚡</div>
@@ -774,12 +803,12 @@ Installing: fastfetch, nano, nodejs
           <div class="card">
             <div class="card-icon">⌨</div>
             <h3>PTY &amp; ANSI 256-Color</h3>
-            <p>Interactive <code>stdin</code> for <code>[Y/n]</code> prompts, <code>nano</code> support, VT100 alternate screen buffer, sticky <code>Ctrl</code>/<code>Alt</code> extra keys, and per-tab history.</p>
+            <p>Real PTY for <code>nano</code> and <code>node</code>, interactive <code>stdin</code>, context selection menu (Copy/Cut/Select All), real <code>Tab</code> autocomplete, and sticky <code>Ctrl</code>/<code>Alt</code> keys.</p>
           </div>
           <div class="card">
             <div class="card-icon">⇄</div>
             <h3>Android File Bridge</h3>
-            <p>Safely bridge <code>Downloads</code>, <code>Documents</code>, <code>Pictures</code>, and <code>Music</code> via Storage Access Framework directly into <code>~/android/</code>.</p>
+            <p>Bridge <code>Downloads</code>, <code>Documents</code>, <code>Pictures</code>, and <code>Music</code> via Storage Access Framework directly into <code>~/</code> and <code>~/android/</code> for instant <code>ls</code> and <code>cd</code>.</p>
           </div>
           <div class="card">
             <div class="card-icon">✓</div>
@@ -794,9 +823,9 @@ Installing: fastfetch, nano, nodejs
     <section id="screenshots">
       <div class="wrap">
         <div class="sec-head">
-          <div class="sec-kicker">Screenshots</div>
+          <div class="sec-kicker">Screens &amp; UI</div>
           <h2>Built for OLED clarity on mobile</h2>
-          <p>Drop your real captures into <code>docs/screenshots/</code> and they will automatically appear inside these frames.</p>
+          <p>Clean Material 3 dark workspace designed for long coding sessions, full-screen TUIs, and background diagnostics.</p>
         </div>
 
         <div class="shots-grid">
@@ -804,9 +833,22 @@ Installing: fastfetch, nano, nodejs
             <div class="shot-frame">
               <img src="screenshots/fastfetch.jpg" alt="DevTerm running fastfetch on Debian 13 Trixie" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
               <div class="shot-fallback" style="display:none;">
-                <strong style="color:var(--text);">Fastfetch Preview</strong>
-                <span>Upload your capture to:</span>
-                <code>docs/screenshots/fastfetch.jpg</code>
+                <div class="shot-mini-bar">
+                  <span>● debian-1</span>
+                  <span class="shot-mini-pill">PRoot Ready</span>
+                </div>
+                <div class="shot-mini-pre"><span class="p-user">debian@local</span>:<span class="p-path">~</span>$ fastfetch
+
+<span class="p-green">OS</span>: Debian 13 (trixie) aarch64
+<span class="p-green">Host</span>: Android PRoot
+<span class="p-green">Shell</span>: bash 5.2.37
+<span class="p-green">Packages</span>: dpkg + apt
+<span class="p-green">Locale</span>: C.UTF-8
+
+<span class="p-user">debian@local</span>:<span class="p-path">~</span>$ <span class="cursor"></span></div>
+                <div class="shot-mini-bar" style="border-bottom:none;border-top:1px solid var(--border);padding:8px 0 0;">
+                  <span>Esc</span><span>Ctrl</span><span>Alt</span><span>Tab</span><span>↑ ↓</span>
+                </div>
               </div>
             </div>
             <div class="shot-caption">
@@ -819,9 +861,22 @@ Installing: fastfetch, nano, nodejs
             <div class="shot-frame">
               <img src="screenshots/openclaw.jpg" alt="OpenClaw onboarding running inside DevTerm" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
               <div class="shot-fallback" style="display:none;">
-                <strong style="color:var(--text);">OpenClaw Preview</strong>
-                <span>Upload your capture to:</span>
-                <code>docs/screenshots/openclaw.jpg</code>
+                <div class="shot-mini-bar">
+                  <span>● openclaw</span>
+                  <span class="shot-mini-pill">PTY Active</span>
+                </div>
+                <div class="shot-mini-pre"><span class="p-user">debian@local</span>:<span class="p-path">~</span>$ openclaw onboard
+
+<span class="p-orange">OpenClaw 2026.12</span>
+┌ <span class="p-orange">Agent Gateway Setup</span>
+│
+◆ How would you like to start?
+│ <span class="p-green">● Quick start</span>
+│ <span class="p-dim">○ Custom setup</span>
+└ <span class="p-dim">Enter to confirm</span></div>
+                <div class="shot-mini-bar" style="border-bottom:none;border-top:1px solid var(--border);padding:8px 0 0;">
+                  <span>Copy</span><span>Paste</span><span>Select All</span><span>Ctrl+C</span>
+                </div>
               </div>
             </div>
             <div class="shot-caption">
@@ -834,14 +889,25 @@ Installing: fastfetch, nano, nodejs
             <div class="shot-frame">
               <img src="screenshots/settings.jpg" alt="DevTerm background and battery optimization settings" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';" />
               <div class="shot-fallback" style="display:none;">
-                <strong style="color:var(--text);">Background Settings</strong>
-                <span>Upload your capture to:</span>
-                <code>docs/screenshots/settings.jpg</code>
+                <div class="shot-mini-bar">
+                  <span>Background &amp; Startup</span>
+                  <span class="shot-mini-pill">RUNNING</span>
+                </div>
+                <div class="shot-mini-pre"><span class="p-dim">Live Diagnostics</span>
+Service      <span class="p-green">RUNNING</span>
+Notification <span class="p-green">GRANTED</span>
+Battery Opt. <span class="p-green">IGNORED</span>
+wakeLock     <span class="p-green">true (WL=1)</span>
+wifiLock     <span class="p-green">true (WiFi=1)</span>
+Doze Mode    <span class="p-green">false</span></div>
+                <div class="shot-mini-bar" style="border-bottom:none;border-top:1px solid var(--border);padding:8px 0 0;">
+                  <span>Keep Alive</span><span>~/.startup.sh</span>
+                </div>
               </div>
             </div>
             <div class="shot-caption">
               <strong>Always-On Controls</strong>
-              <span>Keep Alive, WakeLock, Eco Mode &amp; startup script</span>
+              <span>Keep Alive, WakeLock, WiFiLock &amp; live checks</span>
             </div>
           </div>
         </div>
@@ -892,9 +958,9 @@ Installing: fastfetch, nano, nodejs
             <h3>Supported in DevTerm</h3>
             <ul class="compat-list">
               <li><span class="pill-ok">✓</span><span>Full Debian 13 <code>apt</code> packages (Python, Node.js, Git, GCC, <code>nano</code>, <code>fastfetch</code>)</span></li>
-              <li><span class="pill-ok">✓</span><span>Simulated root (<code>sudo -0</code>) inside Debian for system packages &amp; config</span></li>
+              <li><span class="pill-ok">✓</span><span>Simulated root (<code>sudo su</code> via PRoot <code>-0</code>) inside Debian for system packages &amp; config</span></li>
               <li><span class="pill-ok">✓</span><span>Persistent AI agents like <strong>OpenClaw</strong> via <code>~/.startup.sh</code> or <code>pm2</code></span></li>
-              <li><span class="pill-ok">✓</span><span>Android <code>Downloads</code> / <code>Documents</code> folder bridging via SAF</span></li>
+              <li><span class="pill-ok">✓</span><span>Android <code>Downloads</code> / <code>Documents</code> folder bridging directly inside <code>~/</code></span></li>
             </ul>
           </div>
           <div class="card">
@@ -929,7 +995,7 @@ Installing: fastfetch, nano, nodejs
     <div class="wrap">
       <div class="foot-row">
         <a class="brand" href="#">
-          <span class="brand-icon">&gt;_</span>
+          <span class="brand-icon"><img src="favicon.png" alt="DevTerm icon" /></span>
           <span>DevTerm</span>
         </a>
         <div class="foot-links">

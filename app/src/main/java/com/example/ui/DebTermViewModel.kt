@@ -119,6 +119,12 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     val prootStatus: StateFlow<ProotRuntimeStatus> = _prootStatus.asStateFlow()
 
     private var downloadJob: Job? = null
+    @Volatile
+    private var latestBackgroundMode: BackgroundMode = BackgroundMode.KEEP_ALIVE
+    @Volatile
+    private var latestWakeLockEnabled: Boolean = false
+    @Volatile
+    private var latestBatteryThreshold: Int = 15
 
     init {
         viewModelScope.launch {
@@ -140,12 +146,18 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 computedSha256 = if (installed) initialPrefs.imageMetadata.verifiedSha256 else ""
             )
 
+            latestBackgroundMode = initialPrefs.backgroundMode
+            latestWakeLockEnabled = initialPrefs.wakeLockEnabled
+            latestBatteryThreshold = initialPrefs.batteryStopThreshold
+
             // Attach to existing live sessions in SessionRegistry (never restarts Debian if already alive)
             SessionRegistry.ensureInitialized(appContext)
             SessionRegistry.setUiAttached(true)
 
-            // Automatically start the persistent Foreground Service if Background Mode is enabled
-            if (initialPrefs.backgroundMode != BackgroundMode.OFF && !serviceStatus.value.isRunning) {
+            // Always startForegroundService on launch when Background Mode is enabled so
+            // the service is genuinely started (not merely bound by MainActivity.onStart)
+            // and immediately acquires WakeLock/WifiLock when enabled.
+            if (initialPrefs.backgroundMode != BackgroundMode.OFF) {
                 runCatching {
                     DebianBackgroundService.start(
                         context = appContext,
@@ -695,19 +707,36 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setWakeLockEnabled(enabled: Boolean) {
+        latestWakeLockEnabled = enabled
         viewModelScope.launch { repository.setWakeLockEnabled(enabled) }
+        val mode = if (preferences.value.backgroundMode == BackgroundMode.OFF && latestBackgroundMode != BackgroundMode.OFF) {
+            latestBackgroundMode
+        } else {
+            preferences.value.backgroundMode
+        }
+        val threshold = latestBatteryThreshold
         if (serviceStatus.value.isRunning) {
             DebianBackgroundService.updateMeta(
                 appContext,
-                preferences.value.backgroundMode,
+                mode,
                 SessionRegistry.sessionCount(),
-                preferences.value.batteryStopThreshold,
+                threshold,
                 enabled
+            )
+        } else if (enabled && mode != BackgroundMode.OFF) {
+            DebianBackgroundService.start(
+                appContext,
+                mode,
+                SessionRegistry.sessionCount(),
+                threshold,
+                enabled,
+                preferences.value.runStartupOnLaunch
             )
         }
     }
 
     fun setBackgroundMode(mode: BackgroundMode) {
+        latestBackgroundMode = mode
         viewModelScope.launch { repository.setBackgroundMode(mode) }
         if (mode == BackgroundMode.OFF && serviceStatus.value.isRunning) {
             DebianBackgroundService.stop(appContext)
@@ -716,8 +745,8 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 appContext,
                 mode,
                 SessionRegistry.sessionCount(),
-                preferences.value.batteryStopThreshold,
-                preferences.value.wakeLockEnabled
+                latestBatteryThreshold,
+                latestWakeLockEnabled
             )
         } else if (mode != BackgroundMode.OFF) {
             startBackgroundServer()
@@ -726,40 +755,46 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     fun setBatteryStopThreshold(percent: Int) {
         val clamped = percent.coerceIn(5, 50)
+        latestBatteryThreshold = clamped
         viewModelScope.launch { repository.setBatteryStopThreshold(clamped) }
         DebianBackgroundService.updateMeta(
             appContext,
-            preferences.value.backgroundMode,
+            latestBackgroundMode,
             SessionRegistry.sessionCount(),
             clamped,
-            preferences.value.wakeLockEnabled
+            latestWakeLockEnabled
         )
     }
 
     fun startBackgroundServer() {
         val prefs = preferences.value
-        val mode = if (prefs.backgroundMode == BackgroundMode.OFF) BackgroundMode.KEEP_ALIVE else prefs.backgroundMode
+        val baseMode = if (latestBackgroundMode == BackgroundMode.OFF) prefs.backgroundMode else latestBackgroundMode
+        val mode = if (baseMode == BackgroundMode.OFF) BackgroundMode.KEEP_ALIVE else baseMode
+        latestBackgroundMode = mode
         if (prefs.backgroundMode == BackgroundMode.OFF) {
             viewModelScope.launch { repository.setBackgroundMode(mode) }
         }
+        val useWakeLock = latestWakeLockEnabled || prefs.wakeLockEnabled
         DebianBackgroundService.start(
             appContext,
             mode,
             SessionRegistry.sessionCount(),
-            prefs.batteryStopThreshold,
-            prefs.wakeLockEnabled,
+            latestBatteryThreshold,
+            useWakeLock,
             prefs.runStartupOnLaunch
         )
     }
 
     fun restartBackgroundService() {
         val prefs = preferences.value
-        val mode = if (prefs.backgroundMode == BackgroundMode.OFF) BackgroundMode.KEEP_ALIVE else prefs.backgroundMode
+        val baseMode = if (latestBackgroundMode == BackgroundMode.OFF) prefs.backgroundMode else latestBackgroundMode
+        val mode = if (baseMode == BackgroundMode.OFF) BackgroundMode.KEEP_ALIVE else baseMode
+        val useWakeLock = latestWakeLockEnabled || prefs.wakeLockEnabled
         DebianBackgroundService.restart(
             appContext,
             mode,
-            prefs.batteryStopThreshold,
-            prefs.wakeLockEnabled
+            latestBatteryThreshold,
+            useWakeLock
         )
         SessionRegistry.updateStatusMessage("DebianBackgroundService restarted")
     }
