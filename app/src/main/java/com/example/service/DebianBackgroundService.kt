@@ -47,7 +47,15 @@ data class ServiceRuntimeStatus(
     val mode: BackgroundMode = BackgroundMode.KEEP_ALIVE,
     val isWakeLockHeld: Boolean = false,
     val isWifiLockHeld: Boolean = false,
+    val wakeLockTag: String = "DebTerm::ServerWakeLock",
+    val wifiLockTag: String = "DebTerm::WifiLock",
+    val wakeLockAcquireCount: Int = 0,
+    val wifiLockAcquireCount: Int = 0,
+    val isPowerSaveMode: Boolean = false,
+    val isDeviceIdleMode: Boolean = false,
     val isBatterySaverPaused: Boolean = false,
+    val lastLockError: String? = null,
+    val lastLockCheckMs: Long = 0L,
     val activeServices: List<String> = emptyList(),
     val stopReason: String? = null
 )
@@ -68,6 +76,10 @@ class DebianBackgroundService : Service() {
     private var wakeLockRequested: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLockAcquireCount: Int = 0
+    private var wifiLockAcquireCount: Int = 0
+    private var lastLockError: String? = null
+    private var lastNotifSignature: String = ""
     private var hasRunStartupScript = false
     private var isManuallyStopping = false
 
@@ -75,6 +87,7 @@ class DebianBackgroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         isManuallyStopping = false
         createNotificationChannel()
         if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
@@ -178,13 +191,15 @@ class DebianBackgroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Intentionally do NOT stop the service or PRoot sessions when swiped away from Recents.
+        // Intentionally do NOT stop the service, release locks, or kill PRoot sessions when swiped from Recents.
         // android:stopWithTask="false" + START_STICKY keeps Debian running 24/7.
         if (!isManuallyStopping) {
+            syncLocks(pausedForEco = isEcoPaused())
             runCatching {
                 startForegroundCompat(buildNotification())
                 notifyUpdate()
             }
+            updateRuntimeState(isRunning = true, pausedForEco = isEcoPaused())
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -223,14 +238,28 @@ class DebianBackgroundService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)?.apply {
-                setReferenceCounted(false)
+        runCatching {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    ?: error("PowerManager unavailable")
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG).apply {
+                    setReferenceCounted(false)
+                }
             }
-        }
-        if (wakeLock?.isHeld == false) {
-            runCatching { wakeLock?.acquire() }
+            val wl = wakeLock ?: error("WakeLock creation returned null")
+            if (!wl.isHeld) {
+                wl.setReferenceCounted(false)
+                // Untimed acquire: held continuously until Stop or WakeLock toggle off
+                wl.acquire()
+                wakeLockAcquireCount++
+            }
+            if (!wl.isHeld) {
+                lastLockError = "WakeLock acquire() returned isHeld=false"
+            } else if (lastLockError?.startsWith("WakeLock") == true) {
+                lastLockError = null
+            }
+        }.onFailure { err ->
+            lastLockError = "WakeLock error: ${err.javaClass.simpleName}: ${err.message}"
         }
     }
 
@@ -244,19 +273,32 @@ class DebianBackgroundService : Service() {
 
     @Suppress("DEPRECATION")
     private fun acquireWifiLock() {
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        runCatching {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    ?: error("WifiManager unavailable")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, WIFILOCK_TAG).apply {
+                    setReferenceCounted(false)
+                }
             }
-            wifiLock = wm?.createWifiLock(mode, WIFILOCK_TAG)?.apply {
-                setReferenceCounted(false)
+            val wfl = wifiLock ?: error("WifiLock creation returned null")
+            if (!wfl.isHeld) {
+                wfl.setReferenceCounted(false)
+                wfl.acquire()
+                wifiLockAcquireCount++
             }
-        }
-        if (wifiLock?.isHeld == false) {
-            runCatching { wifiLock?.acquire() }
+            if (!wfl.isHeld) {
+                lastLockError = "WifiLock acquire() returned isHeld=false"
+            } else if (lastLockError?.startsWith("WifiLock") == true) {
+                lastLockError = null
+            }
+        }.onFailure { err ->
+            lastLockError = "WifiLock error: ${err.javaClass.simpleName}: ${err.message}"
         }
     }
 
@@ -333,12 +375,20 @@ class DebianBackgroundService : Service() {
                 val ecoPaused = isEcoPaused()
                 syncLocks(pausedForEco = ecoPaused)
                 ensurePersistentNotificationVisible()
+                // Refresh notification immediately whenever live lock state changes
+                val sig = currentNotifSignature()
+                if (sig != lastNotifSignature) {
+                    notifyUpdate()
+                }
                 updateRuntimeState(isRunning = true, pausedForEco = ecoPaused)
                 val intervalMs = if (activeMode == BackgroundMode.ECO) 30_000L else 5_000L
                 delay(intervalMs)
             }
         }
     }
+
+    private fun currentNotifSignature(): String =
+        "${wakeLock?.isHeld == true}:${wifiLock?.isHeld == true}:${activeMode.id}:$activeSessions"
 
     private fun ensurePersistentNotificationVisible() {
         if (isManuallyStopping) return
@@ -367,6 +417,10 @@ class DebianBackgroundService : Service() {
             }
         } else 0
 
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val powerSave = pm?.isPowerSaveMode == true
+        val deviceIdle = pm?.isDeviceIdleMode == true
+
         val holdingWake = isRunning && wakeLock?.isHeld == true
         val holdingWifi = isRunning && wifiLock?.isHeld == true
         val servicesList = if (isRunning) {
@@ -388,7 +442,15 @@ class DebianBackgroundService : Service() {
             mode = activeMode,
             isWakeLockHeld = holdingWake,
             isWifiLockHeld = holdingWifi,
+            wakeLockTag = WAKELOCK_TAG,
+            wifiLockTag = WIFILOCK_TAG,
+            wakeLockAcquireCount = wakeLockAcquireCount,
+            wifiLockAcquireCount = wifiLockAcquireCount,
+            isPowerSaveMode = powerSave,
+            isDeviceIdleMode = deviceIdle,
             isBatterySaverPaused = pausedForEco,
+            lastLockError = lastLockError,
+            lastLockCheckMs = System.currentTimeMillis(),
             activeServices = servicesList,
             stopReason = stopReason
         )
@@ -425,6 +487,7 @@ class DebianBackgroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         monitorJob?.cancel()
         releaseWakeLock()
         releaseWifiLock()
@@ -502,6 +565,7 @@ class DebianBackgroundService : Service() {
             .addAction(0, getString(R.string.notification_action_open), openPending)
             .build()
 
+        lastNotifSignature = currentNotifSignature()
         notification.flags = notification.flags or
             Notification.FLAG_NO_CLEAR or
             Notification.FLAG_ONGOING_EVENT
@@ -512,8 +576,8 @@ class DebianBackgroundService : Service() {
         const val CHANNEL_ID = "debterm_bg_server"
         const val NOTIFICATION_ID = 1042
         private const val TEST_NOTIFICATION_ID = 1043
-        private const val WAKELOCK_TAG = "DebTerm::DebianServerLock"
-        private const val WIFILOCK_TAG = "DebTerm::DebianWifiLock"
+        const val WAKELOCK_TAG = "DebTerm::ServerWakeLock"
+        const val WIFILOCK_TAG = "DebTerm::WifiLock"
         const val ACTION_START = "com.example.action.START_DEBIAN"
         const val ACTION_STOP = "com.example.action.STOP_DEBIAN"
         const val ACTION_RESTART = "com.example.action.RESTART_DEBIAN"
@@ -526,8 +590,21 @@ class DebianBackgroundService : Service() {
         const val EXTRA_WAKELOCK = "extra_wakelock"
         const val EXTRA_RUN_STARTUP = "extra_run_startup"
 
+        @Volatile
+        private var activeInstance: DebianBackgroundService? = null
+
         private val _runtimeStatus = MutableStateFlow(ServiceRuntimeStatus())
         val runtimeStatus: StateFlow<ServiceRuntimeStatus> = _runtimeStatus.asStateFlow()
+
+        /**
+         * Reads live `wakeLock.isHeld`, `wifiLock.isHeld`, Doze, and Battery Saver
+         * directly from the running service instance and refreshes [runtimeStatus].
+         */
+        fun pollLiveStatus(): ServiceRuntimeStatus {
+            val svc = activeInstance ?: return _runtimeStatus.value
+            svc.updateRuntimeState(isRunning = true, pausedForEco = svc.isEcoPaused())
+            return _runtimeStatus.value
+        }
 
         fun start(
             context: Context,

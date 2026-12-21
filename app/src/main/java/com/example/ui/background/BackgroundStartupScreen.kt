@@ -72,6 +72,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.backend.ProotRuntimeStatus
 import com.example.data.BackgroundMode
+import com.example.service.DebianBackgroundService
 import com.example.service.ServiceRuntimeStatus
 import com.example.ui.components.CompactActionButton
 import com.example.ui.components.DebTermSectionCard
@@ -144,6 +145,7 @@ fun BackgroundStartupScreen(
     LaunchedEffect(serviceStatus.isRunning) {
         while (serviceStatus.isRunning) {
             nowMs = System.currentTimeMillis()
+            DebianBackgroundService.pollLiveStatus()
             delay(1000L)
         }
     }
@@ -262,15 +264,49 @@ fun BackgroundStartupScreen(
                             statusText = if (liveBatteryIgnored) "IGNORED" else "RESTRICTED"
                         )
                         LiveCheckRow(
-                            label = "CPU WakeLock held",
+                            label = "wakeLock.isHeld (${serviceStatus.wakeLockTag})",
                             ok = serviceStatus.isWakeLockHeld,
-                            statusText = if (serviceStatus.isWakeLockHeld) "HELD" else "OFF"
+                            statusText = serviceStatus.isWakeLockHeld.toString()
                         )
                         LiveCheckRow(
-                            label = "Wi-Fi low-latency lock",
+                            label = "wifiLock.isHeld (${serviceStatus.wifiLockTag})",
                             ok = serviceStatus.isWifiLockHeld,
-                            statusText = if (serviceStatus.isWifiLockHeld) "HELD" else "OFF"
+                            statusText = serviceStatus.isWifiLockHeld.toString()
                         )
+                        LiveCheckRow(
+                            label = "Doze (isDeviceIdleMode)",
+                            ok = !serviceStatus.isDeviceIdleMode,
+                            statusText = serviceStatus.isDeviceIdleMode.toString()
+                        )
+                        LiveCheckRow(
+                            label = "Battery Saver (isPowerSaveMode)",
+                            ok = !serviceStatus.isPowerSaveMode,
+                            statusText = serviceStatus.isPowerSaveMode.toString()
+                        )
+                        Text(
+                            text = "Scope: SupervisorJob + Dispatchers.IO · Acquires: WL=${serviceStatus.wakeLockAcquireCount} WiFi=${serviceStatus.wifiLockAcquireCount}",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.5.sp
+                            ),
+                            color = TextMuted
+                        )
+                        if (!serviceStatus.lastLockError.isNullOrBlank()) {
+                            Text(
+                                text = serviceStatus.lastLockError,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp
+                                ),
+                                color = StatusWarning
+                            )
+                        } else if (serviceStatus.isWakeLockHeld) {
+                            Text(
+                                text = "If locked processes still freeze (ColorOS/HyperOS/OxygenOS), enable Unrestricted battery & Allow background activity in App Info.",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                color = TextMuted
+                            )
+                        }
                     }
 
                     Row(
