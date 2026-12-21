@@ -391,6 +391,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     fun onExtraKey(key: String) {
         val cur = _currentInput.value
+        if (SessionRegistry.isActiveSessionRunningJob() && key in RUNNING_PASSTHROUGH_KEYS) {
+            _ctrlArmed.value = false
+            _altArmed.value = false
+            if (SessionRegistry.sendKeyToRunningCommand(key)) {
+                return
+            }
+        }
         when (key) {
             "Ctrl" -> toggleCtrl()
             "Alt" -> toggleAlt()
@@ -817,5 +824,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         // running 24/7 in DebianBackgroundService when the UI or task is removed.
         SessionRegistry.setUiAttached(false)
         super.onCleared()
+    }
+
+    private companion object {
+        val RUNNING_PASSTHROUGH_KEYS = setOf("↑", "↓", "←", "→", "Home", "End", "Esc", "Tab")
     }
 }

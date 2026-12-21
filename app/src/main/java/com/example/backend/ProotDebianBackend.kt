@@ -85,6 +85,7 @@ class ProotDebianBackend(
         onCwdChanged = onCwdChanged
     )
 
+    private val stdinLock = Any()
     @Volatile
     private var status: BackendStatus = BackendStatus.DISCONNECTED
     @Volatile
@@ -116,6 +117,9 @@ class ProotDebianBackend(
 
     val isRoot: Boolean
         get() = rootDepth > 0
+
+    val isRunningCommand: Boolean
+        get() = isCommandRunning
 
     val isUsingProot: Boolean
         get() = runtimeStatus.isActive && prootProcess != null
@@ -337,12 +341,7 @@ class ProotDebianBackend(
             val wasRunning = isCommandRunning
             val activeSeq = commandSeq
             withContext(Dispatchers.IO) {
-                runCatching {
-                    prootStdin?.apply {
-                        write(bytes)
-                        flush()
-                    }
-                }
+                writeStdinLocked(bytes)
             }
             if (!isPtyActive) {
                 emitText("^C\n")
@@ -373,17 +372,29 @@ class ProotDebianBackend(
             return
         }
         if (raw == "\u000C") {
-            emitText("\u001B[2J\u001B[H")
+            if (isCommandRunning) {
+                withContext(Dispatchers.IO) {
+                    writeStdinLocked(bytes)
+                }
+            } else {
+                emitText("\u001B[2J\u001B[H")
+            }
             return
         }
         withContext(Dispatchers.IO) {
-            runCatching {
-                prootStdin?.apply {
-                    write(bytes)
-                    flush()
-                }
-            }
+            writeStdinLocked(bytes)
         }
+    }
+
+    private fun writeStdinLocked(bytes: ByteArray): Boolean {
+        return runCatching {
+            synchronized(stdinLock) {
+                val stream = prootStdin ?: return false
+                stream.write(bytes)
+                stream.flush()
+                true
+            }
+        }.getOrDefault(false)
     }
 
     private fun interruptRunningChildren(proc: Process): Boolean {
@@ -451,12 +462,7 @@ class ProotDebianBackend(
                 emitText("$cleanCmd\n")
             }
             val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    prootStdin?.apply {
-                        write("$cleanCmd\n".toByteArray(Charsets.UTF_8))
-                        flush()
-                    } != null
-                }.getOrDefault(false)
+                writeStdinLocked("$cleanCmd\n".toByteArray(Charsets.UTF_8))
             }
             if (!ok) {
                 isCommandRunning = false
@@ -525,12 +531,7 @@ class ProotDebianBackend(
             // In PTY mode, emit only the colored prompt prefix; the kernel PTY echoes the command + newline
             emitPromptEcho("")
             val wrote = withContext(Dispatchers.IO) {
-                runCatching {
-                    prootStdin?.apply {
-                        write("$effectiveCmd\n".toByteArray(Charsets.UTF_8))
-                        flush()
-                    } != null
-                }.getOrDefault(false)
+                writeStdinLocked("$effectiveCmd\n".toByteArray(Charsets.UTF_8))
             }
             if (!wrote) {
                 emitText("$effectiveCmd\n")
@@ -541,12 +542,7 @@ class ProotDebianBackend(
             emitPromptEcho("$cleanCmd\n")
             val wrapped = "$effectiveCmd\n$SENTINEL_CMD\n"
             val wrote = withContext(Dispatchers.IO) {
-                runCatching {
-                    prootStdin?.apply {
-                        write(wrapped.toByteArray(Charsets.UTF_8))
-                        flush()
-                    } != null
-                }.getOrDefault(false)
+                writeStdinLocked(wrapped.toByteArray(Charsets.UTF_8))
             }
             if (!wrote) {
                 isCommandRunning = false

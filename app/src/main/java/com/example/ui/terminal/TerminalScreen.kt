@@ -513,6 +513,26 @@ fun TerminalScreen(
                                             onExtraKey("↓")
                                             true
                                         }
+                                        Key.DirectionLeft -> {
+                                            onExtraKey("←")
+                                            true
+                                        }
+                                        Key.DirectionRight -> {
+                                            onExtraKey("→")
+                                            true
+                                        }
+                                        Key.MoveHome -> {
+                                            onExtraKey("Home")
+                                            true
+                                        }
+                                        Key.MoveEnd -> {
+                                            onExtraKey("End")
+                                            true
+                                        }
+                                        Key.Escape -> {
+                                            onExtraKey("Esc")
+                                            true
+                                        }
                                         else -> false
                                     }
                                 } else {
@@ -1050,10 +1070,10 @@ private fun ExtraKeysToolbar(
                                 Icon(
                                     imageVector = arrowIcon,
                                     contentDescription = when (key) {
-                                        "↑" -> "History up"
-                                        "↓" -> "History down"
-                                        "←" -> "Cursor left"
-                                        else -> "Cursor right"
+                                        "↑" -> "Arrow up"
+                                        "↓" -> "Arrow down"
+                                        "←" -> "Arrow left"
+                                        else -> "Arrow right"
                                     },
                                     tint = fg,
                                     modifier = Modifier.size(16.dp)

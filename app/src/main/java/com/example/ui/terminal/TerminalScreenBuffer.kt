@@ -72,13 +72,32 @@ data class StyledTerminalLine(
 data class TerminalScreenSnapshot(
     val lines: List<StyledTerminalLine> = emptyList(),
     val endsWithNewline: Boolean = true,
-    val version: Long = 0L
+    val version: Long = 0L,
+    val isApplicationCursorKeysMode: Boolean = false
 ) {
     fun toPlainText(): String = buildString {
         lines.forEachIndexed { idx, line ->
             append(line.text)
             if (idx < lines.lastIndex || endsWithNewline) append('\n')
         }
+    }
+}
+
+/**
+ * Maps terminal navigation/control keys to raw VT100/ANSI escape sequences,
+ * respecting DEC Application Cursor Keys Mode (DECCKM: `\u001B[?1h` / `\u001B[?1l`).
+ */
+object TerminalKeySequences {
+    fun resolve(key: String, applicationCursorKeysMode: Boolean): String? = when (key) {
+        "↑" -> if (applicationCursorKeysMode) "\u001BOA" else "\u001B[A"
+        "↓" -> if (applicationCursorKeysMode) "\u001BOB" else "\u001B[B"
+        "→" -> if (applicationCursorKeysMode) "\u001BOC" else "\u001B[C"
+        "←" -> if (applicationCursorKeysMode) "\u001BOD" else "\u001B[D"
+        "Home" -> if (applicationCursorKeysMode) "\u001BOH" else "\u001B[H"
+        "End" -> if (applicationCursorKeysMode) "\u001BOF" else "\u001B[F"
+        "Esc" -> "\u001B"
+        "Tab" -> "\t"
+        else -> null
     }
 }
 
@@ -182,6 +201,11 @@ class TerminalScreenBuffer(
     private var parseState = ParseState.NORMAL
     private val seqBuffer = StringBuilder()
     private var version = 0L
+    @Volatile
+    private var applicationCursorKeysMode = false
+
+    val isApplicationCursorKeysMode: Boolean
+        get() = applicationCursorKeysMode
 
     private class BackupScreen(
         val lines: List<MutableLine>,
@@ -222,6 +246,10 @@ class TerminalScreenBuffer(
         clearAllLocked()
         version++
         buildSnapshotLocked()
+    }
+
+    fun setApplicationCursorKeysMode(enabled: Boolean) = synchronized(lock) {
+        applicationCursorKeysMode = enabled
     }
 
     fun snapshot(): TerminalScreenSnapshot = synchronized(lock) {
@@ -288,6 +316,7 @@ class TerminalScreenBuffer(
             'c' -> {
                 clearAllLocked()
                 currentStyle = TerminalStyle.DEFAULT
+                applicationCursorKeysMode = false
                 parseState = ParseState.NORMAL
             }
             'M' -> {
@@ -327,12 +356,16 @@ class TerminalScreenBuffer(
     }
 
     private fun dispatchCsi(rawParams: String, finalChar: Char) {
-        // DEC private mode sequences: handle alternate screen buffer (?1049h/l, ?1047h/l, ?47h/l)
+        // DEC private mode sequences: handle DECCKM (?1h/l) and alternate screen buffer (?1049h/l, ?1047h/l, ?47h/l)
         if (rawParams.startsWith('?')) {
             if (finalChar == 'h' || finalChar == 'l') {
+                val enable = finalChar == 'h'
                 val modes = rawParams.drop(1).split(';').mapNotNull { it.trim().toIntOrNull() }
+                if (modes.any { it == 1 }) {
+                    applicationCursorKeysMode = enable
+                }
                 if (modes.any { it == 1049 || it == 1047 || it == 47 }) {
-                    if (finalChar == 'h') enterAltScreen() else exitAltScreen()
+                    if (enable) enterAltScreen() else exitAltScreen()
                 }
             }
             return
@@ -574,7 +607,8 @@ class TerminalScreenBuffer(
             return TerminalScreenSnapshot(
                 lines = emptyList(),
                 endsWithNewline = true,
-                version = version
+                version = version,
+                isApplicationCursorKeysMode = applicationCursorKeysMode
             )
         }
 
@@ -589,7 +623,8 @@ class TerminalScreenBuffer(
         return TerminalScreenSnapshot(
             lines = immutable,
             endsWithNewline = endsWithNewline,
-            version = version
+            version = version,
+            isApplicationCursorKeysMode = applicationCursorKeysMode
         )
     }
 

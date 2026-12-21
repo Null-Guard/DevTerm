@@ -11,6 +11,7 @@ import com.example.data.BridgedFolder
 import com.example.data.DebTermPreferencesRepository
 import com.example.data.SavedTabMeta
 import com.example.ui.TerminalSessionUi
+import com.example.ui.terminal.TerminalKeySequences
 import com.example.ui.terminal.TerminalScreenBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap
 object SessionRegistry {
 
     private val registryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stdinDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     private val _sessions = MutableStateFlow<List<TerminalSessionUi>>(emptyList())
     val sessions: StateFlow<List<TerminalSessionUi>> = _sessions.asStateFlow()
@@ -165,8 +167,12 @@ object SessionRegistry {
         backends[_activeTabId.value] ?: backends.values.firstOrNull()
     }
 
-    fun isActiveSessionRunningJob(): Boolean =
-        _sessions.value.firstOrNull { it.id == _activeTabId.value }?.hasRunningJob == true
+    fun isActiveSessionRunningJob(): Boolean {
+        val activeId = _activeTabId.value
+        val backendRunning = synchronized(backendsLock) { backends[activeId]?.isRunningCommand } == true
+        val uiRunning = _sessions.value.firstOrNull { it.id == activeId }?.hasRunningJob == true
+        return backendRunning || uiRunning
+    }
 
     fun refreshProotStatus() {
         val ctx = appContext ?: return
@@ -249,9 +255,27 @@ object SessionRegistry {
 
     fun writeToActive(bytes: ByteArray) {
         val backend = activeBackend() ?: return
-        registryScope.launch {
+        registryScope.launch(stdinDispatcher) {
             backend.write(bytes)
         }
+    }
+
+    /**
+     * Routes special/navigation keys (`↑`, `↓`, `←`, `→`, `Home`, `End`, `Esc`, `Tab`)
+     * straight to the active PRoot PTY stdin as raw VT100/ANSI escape sequences while
+     * a command or TUI is actively running.
+     */
+    fun sendKeyToRunningCommand(key: String): Boolean {
+        if (!isActiveSessionRunningJob()) return false
+        val activeId = _activeTabId.value
+        val appCursorMode = screenBuffers[activeId]?.isApplicationCursorKeysMode == true
+        val sequence = TerminalKeySequences.resolve(key, appCursorMode) ?: return false
+        val backend = activeBackend() ?: return false
+        val bytes = sequence.toByteArray(Charsets.UTF_8)
+        registryScope.launch(stdinDispatcher) {
+            backend.write(bytes)
+        }
+        return true
     }
 
     fun emitSystemNoticeToActive(message: String) {
@@ -379,6 +403,9 @@ object SessionRegistry {
                 registryScope.launch { repository?.saveTabHistory(id, updated) }
             },
             onJobStateChanged = { running, jobLabel ->
+                if (!running) {
+                    screenBuffers[id]?.setApplicationCursorKeysMode(false)
+                }
                 _sessions.update { list ->
                     list.map { s ->
                         if (s.id == id) s.copy(hasRunningJob = running, runningJobLabel = jobLabel) else s
