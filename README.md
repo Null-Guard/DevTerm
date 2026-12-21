@@ -29,7 +29,7 @@ No root. No bloated VM image. No mock shell. Just native Jetpack Compose speed o
 
 | `fastfetch` on Debian 13 (`trixie`, `arm64`) | `openclaw onboard` interactive session |
 | :---: | :---: |
-| ![fastfetch](docs/screenshots/fastfetch.png) | ![openclaw onboard](docs/screenshots/openclaw.png) |
+| ![fastfetch](docs/screenshots/fastfetch.jpg) | ![openclaw onboard](docs/screenshots/openclaw.jpg) |
 
 ---
 
