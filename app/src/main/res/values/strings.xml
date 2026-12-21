@@ -6,5 +6,5 @@
     <string name="notification_text">Background service active · Tap Open to attach</string>
     <string name="notification_action_open">Open</string>
     <string name="notification_action_stop">Stop</string>
-    <string name="foreground_service_special_use_explanation">Runs a user-initiated local Debian 13 Linux terminal server session persistently in the background when Keep Alive or Eco Mode is enabled.</string>
+    <string name="foreground_service_special_use_explanation">Persistent local Linux terminal environment</string>
 </resources>

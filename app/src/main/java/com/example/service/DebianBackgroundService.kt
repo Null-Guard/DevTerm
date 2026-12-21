@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,8 +8,11 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
+import android.os.Binder
 import android.os.Build
 import android.os.Debug
 import android.os.IBinder
@@ -42,6 +46,7 @@ data class ServiceRuntimeStatus(
     val processMemoryMb: Int = 0,
     val mode: BackgroundMode = BackgroundMode.KEEP_ALIVE,
     val isWakeLockHeld: Boolean = false,
+    val isWifiLockHeld: Boolean = false,
     val isBatterySaverPaused: Boolean = false,
     val activeServices: List<String> = emptyList(),
     val stopReason: String? = null
@@ -49,6 +54,11 @@ data class ServiceRuntimeStatus(
 
 class DebianBackgroundService : Service() {
 
+    inner class LocalBinder : Binder() {
+        fun getService(): DebianBackgroundService = this@DebianBackgroundService
+    }
+
+    private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
     private var startedAtMs: Long = 0L
@@ -57,27 +67,57 @@ class DebianBackgroundService : Service() {
     private var activeSessions: Int = 1
     private var wakeLockRequested: Boolean = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var hasRunStartupScript = false
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
+        activeSessions = SessionRegistry.sessionCount()
+        // Immediately enter foreground well within Android's 5-second limit
+        startForegroundCompat(buildNotification())
+        SessionRegistry.ensureInitialized(applicationContext)
+        updateRuntimeState(isRunning = true, pausedForEco = isEcoPaused())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopServiceGracefully("Stopped from notification")
+                stopServiceAndSessions("Stopped by user")
                 return START_NOT_STICKY
             }
-            ACTION_UPDATE_META -> {
-                activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, activeSessions)
-                batteryThresholdPercent = intent.getIntExtra(EXTRA_BATTERY_THRESHOLD, batteryThresholdPercent)
+            ACTION_TEST_NOTIFICATION -> {
+                postTestNotification()
+                notifyUpdate()
+                return START_STICKY
+            }
+            ACTION_RESTART -> {
+                if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
+                SessionRegistry.ensureInitialized(applicationContext)
+                activeSessions = SessionRegistry.sessionCount()
                 activeMode = BackgroundMode.fromId(intent.getStringExtra(EXTRA_MODE) ?: activeMode.id)
+                batteryThresholdPercent = intent.getIntExtra(EXTRA_BATTERY_THRESHOLD, batteryThresholdPercent)
                 wakeLockRequested = intent.getBooleanExtra(EXTRA_WAKELOCK, wakeLockRequested)
-                syncWakeLock(pausedForEco = isEcoPaused())
+                startForegroundCompat(buildNotification())
+                syncLocks(pausedForEco = isEcoPaused())
+                startMonitoringLoop()
+                return START_STICKY
+            }
+            ACTION_UPDATE_META -> {
+                activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, SessionRegistry.sessionCount())
+                if (intent.hasExtra(EXTRA_BATTERY_THRESHOLD)) {
+                    batteryThresholdPercent = intent.getIntExtra(EXTRA_BATTERY_THRESHOLD, batteryThresholdPercent)
+                }
+                if (intent.hasExtra(EXTRA_MODE)) {
+                    activeMode = BackgroundMode.fromId(intent.getStringExtra(EXTRA_MODE) ?: activeMode.id)
+                }
+                if (intent.hasExtra(EXTRA_WAKELOCK)) {
+                    wakeLockRequested = intent.getBooleanExtra(EXTRA_WAKELOCK, wakeLockRequested)
+                }
+                syncLocks(pausedForEco = isEcoPaused())
                 notifyUpdate()
                 updateRuntimeState(isRunning = true, pausedForEco = isEcoPaused())
                 return START_STICKY
@@ -85,6 +125,7 @@ class DebianBackgroundService : Service() {
             null -> {
                 // Service restarted by OS under START_STICKY — restore saved preferences cleanly
                 if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
+                SessionRegistry.ensureInitialized(applicationContext)
                 startForegroundCompat(buildNotification())
                 serviceScope.launch {
                     val prefs = runCatching {
@@ -92,7 +133,7 @@ class DebianBackgroundService : Service() {
                     }.getOrNull()
                     if (prefs != null) {
                         activeMode = if (prefs.backgroundMode == BackgroundMode.OFF) BackgroundMode.KEEP_ALIVE else prefs.backgroundMode
-                        activeSessions = prefs.savedTabs.size.coerceAtLeast(1)
+                        activeSessions = SessionRegistry.sessionCount()
                         batteryThresholdPercent = prefs.batteryStopThreshold
                         wakeLockRequested = prefs.wakeLockEnabled
                         if (!hasRunStartupScript && prefs.runStartupOnLaunch) {
@@ -100,21 +141,22 @@ class DebianBackgroundService : Service() {
                             runStartupScriptAsync()
                         }
                     }
-                    syncWakeLock(pausedForEco = isEcoPaused())
+                    syncLocks(pausedForEco = isEcoPaused())
                     notifyUpdate()
                     startMonitoringLoop()
                 }
                 return START_STICKY
             }
             else -> {
-                activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, 1)
+                SessionRegistry.ensureInitialized(applicationContext)
+                activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, SessionRegistry.sessionCount())
                 batteryThresholdPercent = intent.getIntExtra(EXTRA_BATTERY_THRESHOLD, 15)
                 activeMode = BackgroundMode.fromId(intent.getStringExtra(EXTRA_MODE) ?: BackgroundMode.KEEP_ALIVE.id)
                 wakeLockRequested = intent.getBooleanExtra(EXTRA_WAKELOCK, false)
                 val shouldRunStartup = intent.getBooleanExtra(EXTRA_RUN_STARTUP, true)
                 if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
                 startForegroundCompat(buildNotification())
-                syncWakeLock(pausedForEco = isEcoPaused())
+                syncLocks(pausedForEco = isEcoPaused())
                 if (shouldRunStartup && !hasRunStartupScript) {
                     hasRunStartupScript = true
                     runStartupScriptAsync()
@@ -123,6 +165,12 @@ class DebianBackgroundService : Service() {
                 return START_STICKY
             }
         }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Intentionally do NOT stop the service or PRoot sessions when swiped away from Recents.
+        // android:stopWithTask="false" + START_STICKY keeps Debian running 24/7.
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun runStartupScriptAsync() {
@@ -147,20 +195,26 @@ class DebianBackgroundService : Service() {
         }
     }
 
-    private fun syncWakeLock(pausedForEco: Boolean) {
+    private fun syncLocks(pausedForEco: Boolean) {
         val shouldHold = wakeLockRequested && !pausedForEco && activeMode != BackgroundMode.OFF
         if (shouldHold) {
-            if (wakeLock == null) {
-                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)?.apply {
-                    setReferenceCounted(false)
-                }
-            }
-            if (wakeLock?.isHeld == false) {
-                runCatching { wakeLock?.acquire() }
-            }
+            acquireWakeLock()
+            acquireWifiLock()
         } else {
             releaseWakeLock()
+            releaseWifiLock()
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKELOCK_TAG)?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wakeLock?.isHeld == false) {
+            runCatching { wakeLock?.acquire() }
         }
     }
 
@@ -168,6 +222,32 @@ class DebianBackgroundService : Service() {
         runCatching {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock == null) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, WIFILOCK_TAG)?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        if (wifiLock?.isHeld == false) {
+            runCatching { wifiLock?.acquire() }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
             }
         }
     }
@@ -191,6 +271,38 @@ class DebianBackgroundService : Service() {
         }
     }
 
+    private fun postTestNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        runCatching {
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPending = PendingIntent.getActivity(
+                this,
+                10,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val testNotif = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_terminal)
+                .setContentTitle("DebTerm notification test")
+                .setContentText("Persistent status notifications are working (${SessionRegistry.sessionCount()} live tab(s)).")
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setAutoCancel(true)
+                .setSilent(true)
+                .setContentIntent(openPending)
+                .build()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(TEST_NOTIFICATION_ID, testNotif)
+        }
+    }
+
     private fun startMonitoringLoop() {
         monitorJob?.cancel()
         updateRuntimeState(isRunning = true, pausedForEco = isEcoPaused())
@@ -198,13 +310,13 @@ class DebianBackgroundService : Service() {
             while (isActive) {
                 val batteryPercent = readBatteryPercent()
                 if (batteryPercent in 1 until batteryThresholdPercent) {
-                    stopServiceGracefully("Auto-stopped: battery below $batteryThresholdPercent%")
+                    stopServiceAndSessions("Auto-stopped: battery below $batteryThresholdPercent%")
                     break
                 }
+                activeSessions = SessionRegistry.sessionCount()
                 val ecoPaused = isEcoPaused()
-                syncWakeLock(pausedForEco = ecoPaused)
+                syncLocks(pausedForEco = ecoPaused)
                 updateRuntimeState(isRunning = true, pausedForEco = ecoPaused)
-                // Eco Mode uses longer idle sleep intervals to avoid unnecessary CPU wakeups
                 val intervalMs = if (activeMode == BackgroundMode.ECO) 30_000L else 5_000L
                 delay(intervalMs)
             }
@@ -226,12 +338,14 @@ class DebianBackgroundService : Service() {
             }
         } else 0
 
-        val holdingLock = isRunning && wakeLock?.isHeld == true
+        val holdingWake = isRunning && wakeLock?.isHeld == true
+        val holdingWifi = isRunning && wifiLock?.isHeld == true
         val servicesList = if (isRunning) {
             buildList {
                 add("Foreground Service")
                 if (activeMode == BackgroundMode.ECO) add("Eco Throttle")
-                if (holdingLock) add("Partial WakeLock")
+                if (holdingWake) add("Partial WakeLock")
+                if (holdingWifi) add("WifiLock")
                 if (hasRunStartupScript) add("~/.startup.sh")
             }
         } else emptyList()
@@ -243,7 +357,8 @@ class DebianBackgroundService : Service() {
             activeSessions = activeSessions,
             processMemoryMb = realMemoryMb,
             mode = activeMode,
-            isWakeLockHeld = holdingLock,
+            isWakeLockHeld = holdingWake,
+            isWifiLockHeld = holdingWifi,
             isBatterySaverPaused = pausedForEco,
             activeServices = servicesList,
             stopReason = stopReason
@@ -261,12 +376,16 @@ class DebianBackgroundService : Service() {
         return batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
     }
 
-    private fun stopServiceGracefully(reason: String) {
+    private fun stopServiceAndSessions(reason: String) {
         monitorJob?.cancel()
         releaseWakeLock()
+        releaseWifiLock()
         startedAtMs = 0L
         hasRunStartupScript = false
         updateRuntimeState(isRunning = false, pausedForEco = false, stopReason = reason)
+        serviceScope.launch {
+            runCatching { SessionRegistry.shutdownAllSessions() }
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -274,6 +393,7 @@ class DebianBackgroundService : Service() {
     override fun onDestroy() {
         monitorJob?.cancel()
         releaseWakeLock()
+        releaseWifiLock()
         serviceScope.cancel()
         if (_runtimeStatus.value.isRunning) {
             updateRuntimeState(isRunning = false, pausedForEco = false, stopReason = "Service stopped")
@@ -320,11 +440,13 @@ class DebianBackgroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val count = activeSessions.coerceAtLeast(1)
         val subtitle = buildString {
-            append(if (activeMode == BackgroundMode.ECO) "Eco Mode" else "Keep Alive")
-            if (wakeLockRequested && !isEcoPaused()) append(" · WakeLock")
+            append("$count active session${if (count == 1) "" else "s"}")
             append(" · ")
-            append("$activeSessions session${if (activeSessions == 1) "" else "s"}")
+            append(if (activeMode == BackgroundMode.ECO) "Eco Mode" else "Keep Alive")
+            if (wakeLock?.isHeld == true) append(" · WakeLock")
+            if (wifiLock?.isHeld == true) append("+WiFi")
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -332,7 +454,9 @@ class DebianBackgroundService : Service() {
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(subtitle)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(openPending)
             .addAction(0, getString(R.string.notification_action_open), openPending)
@@ -343,10 +467,14 @@ class DebianBackgroundService : Service() {
     companion object {
         const val CHANNEL_ID = "debterm_bg_server"
         const val NOTIFICATION_ID = 1042
+        private const val TEST_NOTIFICATION_ID = 1043
         private const val WAKELOCK_TAG = "DebTerm::DebianServerLock"
+        private const val WIFILOCK_TAG = "DebTerm::DebianWifiLock"
         const val ACTION_START = "com.example.action.START_DEBIAN"
         const val ACTION_STOP = "com.example.action.STOP_DEBIAN"
+        const val ACTION_RESTART = "com.example.action.RESTART_DEBIAN"
         const val ACTION_UPDATE_META = "com.example.action.UPDATE_DEBIAN_META"
+        const val ACTION_TEST_NOTIFICATION = "com.example.action.TEST_NOTIFICATION"
         const val EXTRA_SESSION_COUNT = "extra_session_count"
         const val EXTRA_BATTERY_THRESHOLD = "extra_battery_threshold"
         const val EXTRA_MODE = "extra_mode"
@@ -375,6 +503,43 @@ class DebianBackgroundService : Service() {
             ContextCompat.startForegroundService(context, intent)
         }
 
+        fun restart(
+            context: Context,
+            mode: BackgroundMode,
+            batteryThreshold: Int,
+            wakeLockEnabled: Boolean
+        ) {
+            val intent = Intent(context, DebianBackgroundService::class.java).apply {
+                action = ACTION_RESTART
+                putExtra(EXTRA_MODE, mode.id)
+                putExtra(EXTRA_BATTERY_THRESHOLD, batteryThreshold)
+                putExtra(EXTRA_WAKELOCK, wakeLockEnabled)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun sendTestNotification(context: Context) {
+            val intent = Intent(context, DebianBackgroundService::class.java).apply {
+                action = ACTION_TEST_NOTIFICATION
+            }
+            runCatching {
+                if (_runtimeStatus.value.isRunning) {
+                    context.startService(intent)
+                } else {
+                    ContextCompat.startForegroundService(context, intent)
+                }
+            }
+        }
+
+        fun onSessionCountChanged(context: Context, count: Int) {
+            if (!_runtimeStatus.value.isRunning) return
+            val intent = Intent(context, DebianBackgroundService::class.java).apply {
+                action = ACTION_UPDATE_META
+                putExtra(EXTRA_SESSION_COUNT, count.coerceAtLeast(1))
+            }
+            runCatching { context.startService(intent) }
+        }
+
         fun updateMeta(
             context: Context,
             mode: BackgroundMode,
@@ -390,7 +555,7 @@ class DebianBackgroundService : Service() {
                 putExtra(EXTRA_BATTERY_THRESHOLD, batteryThreshold)
                 putExtra(EXTRA_WAKELOCK, wakeLockEnabled)
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun stop(context: Context) {
@@ -398,7 +563,7 @@ class DebianBackgroundService : Service() {
             val intent = Intent(context, DebianBackgroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }

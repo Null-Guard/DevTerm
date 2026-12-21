@@ -4,10 +4,10 @@ import android.app.Application
 import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.example.backend.DebianImageDownloader
 import com.example.backend.DebianWorkspaceManager
 import com.example.backend.ImageDownloadProgress
@@ -17,17 +17,16 @@ import com.example.backend.ProotRuntimeStatus
 import com.example.backend.RootfsExtractor
 import com.example.backend.SafBridgeResolver
 import com.example.backend.StorageSnapshot
-import com.example.ui.terminal.TerminalScreenBuffer
-import com.example.ui.terminal.TerminalScreenSnapshot
 import com.example.data.AppPreferencesState
 import com.example.data.BackgroundMode
 import com.example.data.BridgedFolder
 import com.example.data.CursorStyle
 import com.example.data.DebTermPreferencesRepository
 import com.example.data.DebianImageMetadata
-import com.example.data.SavedTabMeta
 import com.example.service.DebianBackgroundService
 import com.example.service.ServiceRuntimeStatus
+import com.example.service.SessionRegistry
+import com.example.ui.terminal.TerminalScreenSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,8 +39,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.Collections
-import java.util.concurrent.ConcurrentHashMap
 
 enum class AppDestination(val route: String, val label: String) {
     TERMINAL("terminal", "Terminal"),
@@ -61,6 +58,12 @@ data class TerminalSessionUi(
     val runningJobLabel: String? = null
 )
 
+/**
+ * Thin UI ViewModel that attaches to the process-scoped [SessionRegistry] and
+ * [DebianBackgroundService]. It intentionally does NOT own or terminate any
+ * PRoot processes in [onCleared], keeping Debian running 24/7 across app
+ * minimizes, screen locks, and swipes from Recents.
+ */
 class DebTermViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -77,6 +80,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     )
 
     val serviceStatus: StateFlow<ServiceRuntimeStatus> = DebianBackgroundService.runtimeStatus
+    val sessions: StateFlow<List<TerminalSessionUi>> = SessionRegistry.sessions
+    val activeTabId: StateFlow<String> = SessionRegistry.activeTabId
+    val showExitConfirmDialog: StateFlow<Boolean> = SessionRegistry.showExitConfirmDialog
+    val statusMessage: StateFlow<String?> = SessionRegistry.statusMessage
 
     private val _isPreferencesLoaded = MutableStateFlow(false)
     val isPreferencesLoaded: StateFlow<Boolean> = _isPreferencesLoaded.asStateFlow()
@@ -86,12 +93,6 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
 
     private val _currentDestination = MutableStateFlow(AppDestination.TERMINAL)
     val currentDestination: StateFlow<AppDestination> = _currentDestination.asStateFlow()
-
-    private val _sessions = MutableStateFlow<List<TerminalSessionUi>>(emptyList())
-    val sessions: StateFlow<List<TerminalSessionUi>> = _sessions.asStateFlow()
-
-    private val _activeTabId = MutableStateFlow("tab_1")
-    val activeTabId: StateFlow<String> = _activeTabId.asStateFlow()
 
     private val _ctrlArmed = MutableStateFlow(false)
     val ctrlArmed: StateFlow<Boolean> = _ctrlArmed.asStateFlow()
@@ -114,23 +115,10 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     private val _isUiInForeground = MutableStateFlow(true)
     val isUiInForeground: StateFlow<Boolean> = _isUiInForeground.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow<String?>(null)
-    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
-
     private val _prootStatus = MutableStateFlow(ProotDebianBackend.inspectRuntime(appContext))
     val prootStatus: StateFlow<ProotRuntimeStatus> = _prootStatus.asStateFlow()
 
-    private val _showExitConfirmDialog = MutableStateFlow(false)
-    val showExitConfirmDialog: StateFlow<Boolean> = _showExitConfirmDialog.asStateFlow()
-
-    private val backends = linkedMapOf<String, ProotDebianBackend>()
-    private val outputJobs = ConcurrentHashMap<String, Job>()
-    private val screenBuffers = ConcurrentHashMap<String, TerminalScreenBuffer>()
-    private val dirtyBufferIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
-    private val cachedTabHistories = ConcurrentHashMap<String, List<String>>()
     private var downloadJob: Job? = null
-    private var nextTabIndex = 2
-    private var initialized = false
 
     init {
         viewModelScope.launch {
@@ -152,11 +140,24 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 computedSha256 = if (installed) initialPrefs.imageMetadata.verifiedSha256 else ""
             )
 
-            cachedTabHistories.clear()
-            cachedTabHistories.putAll(initialPrefs.tabHistories)
+            // Attach to existing live sessions in SessionRegistry (never restarts Debian if already alive)
+            SessionRegistry.ensureInitialized(appContext)
+            SessionRegistry.setUiAttached(true)
 
-            // Always open directly into the live shell without blocking on a setup wizard
-            initSessions(initialPrefs.savedTabs, initialPrefs.activeTabId)
+            // Automatically start the persistent Foreground Service if Background Mode is enabled
+            if (initialPrefs.backgroundMode != BackgroundMode.OFF && !serviceStatus.value.isRunning) {
+                runCatching {
+                    DebianBackgroundService.start(
+                        context = appContext,
+                        mode = initialPrefs.backgroundMode,
+                        sessionCount = initialPrefs.savedTabs.size.coerceAtLeast(1),
+                        batteryThreshold = initialPrefs.batteryStopThreshold,
+                        wakeLockEnabled = initialPrefs.wakeLockEnabled,
+                        runStartupScript = initialPrefs.runStartupOnLaunch
+                    )
+                }
+            }
+
             _currentDestination.value = AppDestination.TERMINAL
 
             if (installed && !extractor.isFullRootfsExtracted()) {
@@ -167,15 +168,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             }
 
             refreshSafCounts(initialPrefs.bridgedFolders)
-            initialized = true
             _isPreferencesLoaded.value = true
         }
     }
 
     private fun ensureRootfsExtractedAsync(archiveFile: File, sha256: String) {
         viewModelScope.launch {
-            val activeBackend = backends[_activeTabId.value]
-            activeBackend?.emitSystemNotice(
+            SessionRegistry.emitSystemNoticeToActive(
                 "\u001B[36m[rootfs]\u001B[0m Extracting full Debian 13 tree (symlinks + permissions) from ${archiveFile.name}…"
             )
             _downloadProgress.value = _downloadProgress.value.copy(
@@ -195,58 +194,38 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                     computedSha256 = sha256
                 )
                 refreshStorageStats()
-                val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
+                val diag = RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
                 val warnText = if (summary.skippedErrors > 0) {
                     " (${summary.skippedErrors} warnings: ${summary.firstErrors.take(2).joinToString("; ")})"
                 } else ""
-                backends[_activeTabId.value]?.emitSystemNotice(
+                SessionRegistry.emitSystemNoticeToActive(
                     "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks$warnText.\n\u001B[2m$diag\u001B[0m"
                 )
-                _statusMessage.value = "Full rootfs extracted (${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks)"
-                autoLaunchProotIfReady()
+                SessionRegistry.updateStatusMessage(
+                    "Full rootfs extracted (${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks)"
+                )
+                SessionRegistry.autoLaunchProotIfReady()
             }.onFailure { err ->
                 _downloadProgress.value = _downloadProgress.value.copy(
                     stage = ImageStage.ERROR,
                     errorMessage = "Extraction failed: ${err.message}"
                 )
-                backends[_activeTabId.value]?.emitSystemNotice(
+                SessionRegistry.emitSystemNoticeToActive(
                     "\u001B[31m[rootfs]\u001B[0m Extraction warning: ${err.message}"
                 )
             }
         }
     }
 
-    private suspend fun autoLaunchProotIfReady() {
-        val status = withContext(Dispatchers.IO) {
-            ProotDebianBackend.inspectRuntime(appContext, preferences.value.imageMetadata.customRootfsPath)
-        }
-        _prootStatus.value = status
-        if (!status.isActive) return
-
-        val activeId = _activeTabId.value
-        val existing = backends[activeId]
-        if (existing != null && existing.isUsingProot) return
-
-        val title = _sessions.value.firstOrNull { it.id == activeId }?.title ?: "debian-1"
-        outputJobs.remove(activeId)?.cancel()
-        existing?.close()
-        backends.remove(activeId)
-
-        val newBackend = createRawBackend(activeId, title)
-        backends[activeId] = newBackend
-        newBackend.connect()
-        _statusMessage.value = "Debian 13 · PRoot launched"
-    }
-
     fun reextractRootfs() {
         val meta = preferences.value.imageMetadata
         val archiveFile = File(meta.storagePath)
         if (!archiveFile.exists() || archiveFile.length() == 0L) {
-            _statusMessage.value = "No verified .tar.xz archive found on disk"
+            SessionRegistry.updateStatusMessage("No verified .tar.xz archive found on disk")
             return
         }
         ensureRootfsExtractedAsync(archiveFile, meta.verifiedSha256)
-        _statusMessage.value = "Re-extracting full Debian 13 rootfs…"
+        SessionRegistry.updateStatusMessage("Re-extracting full Debian 13 rootfs…")
     }
 
     fun refreshRootfsDiagnostics() {
@@ -260,6 +239,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 appContext,
                 preferences.value.imageMetadata.customRootfsPath
             )
+            SessionRegistry.refreshProotStatus()
         }
     }
 
@@ -275,126 +255,11 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun initSessions(savedTabs: List<SavedTabMeta>, activeId: String) {
-        if (backends.isNotEmpty()) return
-        val tabsToCreate = savedTabs.ifEmpty { listOf(SavedTabMeta("tab_1", "shell-1")) }
-        tabsToCreate.forEachIndexed { idx, meta ->
-            createBackendSession(meta.id, meta.title)
-            val num = meta.id.removePrefix("tab_").toIntOrNull()
-            if (num != null && num >= nextTabIndex) nextTabIndex = num + 1
-            if (idx + 1 >= nextTabIndex) nextTabIndex = idx + 2
-        }
-        _activeTabId.value = if (tabsToCreate.any { it.id == activeId }) activeId else tabsToCreate.first().id
-    }
-
-    private fun tearDownAllSessions() {
-        val existing = backends.values.toList()
-        val jobs = outputJobs.values.toList()
-        outputJobs.clear()
-        jobs.forEach { it.cancel() }
-        backends.clear()
-        screenBuffers.clear()
-        dirtyBufferIds.clear()
-        _sessions.value = emptyList()
-        _currentInput.value = TextFieldValue("")
-        viewModelScope.launch(Dispatchers.IO) {
-            existing.forEach { runCatching { it.close() } }
-        }
-    }
-
-    private fun createBackendSession(id: String, title: String) {
-        val sessionUi = TerminalSessionUi(id = id, title = title)
-        _sessions.update { it + sessionUi }
-
-        val backend = createRawBackend(id, title)
-        backends[id] = backend
-
-        viewModelScope.launch {
-            backend.connect()
-        }
-    }
-
-    private fun createRawBackend(id: String, title: String): ProotDebianBackend {
-        val backend = ProotDebianBackend(
-            context = appContext,
-            sessionLabel = title,
-            bridgedFoldersProvider = { preferences.value.bridgedFolders },
-            startupScriptProvider = { preferences.value.startupScript },
-            imageVersionProvider = { preferences.value.imageMetadata.version },
-            customRootfsPathProvider = { preferences.value.imageMetadata.customRootfsPath },
-            initialHistory = cachedTabHistories[id].orEmpty(),
-            onHistoryUpdated = { updated ->
-                cachedTabHistories[id] = updated
-                viewModelScope.launch { repository.saveTabHistory(id, updated) }
-            },
-            onJobStateChanged = { running, jobLabel ->
-                _sessions.update { list ->
-                    list.map { s ->
-                        if (s.id == id) s.copy(hasRunningJob = running, runningJobLabel = jobLabel) else s
-                    }
-                }
-            },
-            onCwdChanged = { shortCwd ->
-                _sessions.update { list ->
-                    list.map { s ->
-                        if (s.id == id) {
-                            val sigil = if (s.isRoot) "#" else "$"
-                            s.copy(cwd = shortCwd, promptText = "$shortCwd $sigil")
-                        } else s
-                    }
-                }
-            },
-            onRootStateChanged = { isRoot ->
-                _sessions.update { list ->
-                    list.map { s ->
-                        if (s.id == id) {
-                            val sigil = if (isRoot) "#" else "$"
-                            s.copy(isRoot = isRoot, promptText = "${s.cwd} $sigil")
-                        } else s
-                    }
-                }
-            },
-            onRequestExitApp = {
-                _showExitConfirmDialog.value = true
-            }
-        )
-
-        val screenBuffer = screenBuffers.getOrPut(id) { TerminalScreenBuffer() }
-        outputJobs.remove(id)?.cancel()
-        val job = viewModelScope.launch {
-            backend.outputFlow.collect { bytes ->
-                val text = bytes.toString(Charsets.UTF_8)
-                val snapshot = screenBuffer.append(text)
-                if (!_isUiInForeground.value) {
-                    dirtyBufferIds.add(id)
-                } else {
-                    _sessions.update { list ->
-                        list.map { s ->
-                            if (s.id == id) s.copy(screenSnapshot = snapshot) else s
-                        }
-                    }
-                }
-            }
-        }
-        outputJobs[id] = job
-        return backend
-    }
-
     fun onForegroundChanged(inForeground: Boolean) {
         _isUiInForeground.value = inForeground
+        SessionRegistry.setUiAttached(inForeground)
         if (inForeground) {
-            if (dirtyBufferIds.isNotEmpty()) {
-                val ids = dirtyBufferIds.toList()
-                dirtyBufferIds.clear()
-                _sessions.update { list ->
-                    list.map { s ->
-                        if (s.id in ids) {
-                            val snap = screenBuffers[s.id]?.snapshot() ?: s.screenSnapshot
-                            s.copy(screenSnapshot = snap)
-                        } else s
-                    }
-                }
-            }
+            SessionRegistry.ensureInitialized(appContext)
             refreshStorageStats()
             refreshSafCounts(preferences.value.bridgedFolders)
         }
@@ -407,83 +272,32 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearStatusMessage() {
-        _statusMessage.value = null
+        SessionRegistry.updateStatusMessage(null)
     }
 
     fun dismissExitDialog() {
-        _showExitConfirmDialog.value = false
+        SessionRegistry.dismissExitDialog()
     }
 
     fun createNewTab() {
-        val id = "tab_${nextTabIndex++}"
-        val title = "shell-${nextTabIndex - 1}"
-        createBackendSession(id, title)
-        _activeTabId.value = id
+        SessionRegistry.createNewTab()
         _currentInput.value = TextFieldValue("")
-        persistTabs()
-        DebianBackgroundService.updateMeta(
-            appContext,
-            preferences.value.backgroundMode,
-            _sessions.value.size,
-            preferences.value.batteryStopThreshold,
-            preferences.value.wakeLockEnabled
-        )
     }
 
     fun selectTab(id: String) {
-        if (_sessions.value.any { it.id == id }) {
-            _activeTabId.value = id
-            _currentInput.value = TextFieldValue("")
-            persistTabs()
-        }
+        SessionRegistry.selectTab(id)
+        _currentInput.value = TextFieldValue("")
     }
 
     fun renameTab(id: String, newTitle: String) {
-        val clean = newTitle.trim().take(20)
-        if (clean.isEmpty()) return
-        _sessions.update { list -> list.map { s -> if (s.id == id) s.copy(title = clean) else s } }
-        persistTabs()
+        SessionRegistry.renameTab(id, newTitle)
     }
 
     fun closeTab(id: String) {
-        val currentList = _sessions.value
-        if (currentList.size <= 1) {
-            viewModelScope.launch {
-                backends[id]?.write("\u000C".toByteArray(Charsets.UTF_8))
-            }
-            return
-        }
-        outputJobs.remove(id)?.cancel()
-        val backend = backends.remove(id)
-        screenBuffers.remove(id)
-        dirtyBufferIds.remove(id)
-        cachedTabHistories.remove(id)
-        val remaining = currentList.filterNot { it.id == id }
-        _sessions.value = remaining
-        if (_activeTabId.value == id) {
-            _activeTabId.value = remaining.last().id
+        val wasActive = activeTabId.value == id
+        SessionRegistry.closeTab(id)
+        if (wasActive) {
             _currentInput.value = TextFieldValue("")
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { backend?.close() }
-            runCatching { repository.removeTabHistory(id) }
-        }
-        persistTabs()
-        DebianBackgroundService.updateMeta(
-            appContext,
-            preferences.value.backgroundMode,
-            remaining.size,
-            preferences.value.batteryStopThreshold,
-            preferences.value.wakeLockEnabled
-        )
-    }
-
-    private fun persistTabs() {
-        if (!initialized) return
-        val saved = _sessions.value.map { SavedTabMeta(it.id, it.title) }
-        val active = _activeTabId.value
-        viewModelScope.launch {
-            repository.saveTabs(saved, active)
         }
     }
 
@@ -510,30 +324,27 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun handleCtrlCombo(ch: Char) {
-        val backend = backends[_activeTabId.value] ?: return
         val lower = ch.lowercaseChar()
-        val isRunning = _sessions.value.firstOrNull { it.id == _activeTabId.value }?.hasRunningJob == true
-        viewModelScope.launch {
-            when (lower) {
-                'c' -> {
-                    _currentInput.value = TextFieldValue("")
-                    backend.write("\u0003".toByteArray(Charsets.UTF_8))
-                }
-                'l' -> backend.write("\u000C".toByteArray(Charsets.UTF_8))
-                'd' -> backend.write("\u0004".toByteArray(Charsets.UTF_8))
-                'u' -> {
-                    if (isRunning) {
-                        backend.write(byteArrayOf(0x15))
-                    } else {
-                        _currentInput.value = TextFieldValue("")
-                    }
-                }
-                in 'a'..'z' -> {
-                    val ctrlByte = (lower.code - 'a'.code + 1).toByte()
-                    backend.write(byteArrayOf(ctrlByte))
-                }
-                else -> insertAtCursor("^${ch.uppercaseChar()}")
+        val isRunning = SessionRegistry.isActiveSessionRunningJob()
+        when (lower) {
+            'c' -> {
+                _currentInput.value = TextFieldValue("")
+                SessionRegistry.writeToActive("\u0003".toByteArray(Charsets.UTF_8))
             }
+            'l' -> SessionRegistry.writeToActive("\u000C".toByteArray(Charsets.UTF_8))
+            'd' -> SessionRegistry.writeToActive("\u0004".toByteArray(Charsets.UTF_8))
+            'u' -> {
+                if (isRunning) {
+                    SessionRegistry.writeToActive(byteArrayOf(0x15))
+                } else {
+                    _currentInput.value = TextFieldValue("")
+                }
+            }
+            in 'a'..'z' -> {
+                val ctrlByte = (lower.code - 'a'.code + 1).toByte()
+                SessionRegistry.writeToActive(byteArrayOf(ctrlByte))
+            }
+            else -> insertAtCursor("^${ch.uppercaseChar()}")
         }
     }
 
@@ -555,10 +366,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun executeCommand(command: String) {
-        val backend = backends[_activeTabId.value] ?: return
-        viewModelScope.launch {
-            backend.executeLine(command)
-        }
+        SessionRegistry.executeCommand(command)
     }
 
     fun toggleCtrl() {
@@ -570,7 +378,6 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onExtraKey(key: String) {
-        val backend = backends[_activeTabId.value]
         val cur = _currentInput.value
         when (key) {
             "Ctrl" -> toggleCtrl()
@@ -578,18 +385,18 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             "Esc" -> {
                 _ctrlArmed.value = false
                 _altArmed.value = false
-                viewModelScope.launch { backend?.write("\u001B".toByteArray(Charsets.UTF_8)) }
+                SessionRegistry.writeToActive("\u001B".toByteArray(Charsets.UTF_8))
             }
             "Tab" -> {
-                val completed = backend?.completeCommand(cur.text) ?: cur.text
+                val completed = SessionRegistry.completeCommand(cur.text)
                 _currentInput.value = TextFieldValue(completed, TextRange(completed.length))
             }
             "↑" -> {
-                val entry = backend?.getHistoryEntry(-1, cur.text) ?: cur.text
+                val entry = SessionRegistry.getHistoryEntry(-1, cur.text)
                 _currentInput.value = TextFieldValue(entry, TextRange(entry.length))
             }
             "↓" -> {
-                val entry = backend?.getHistoryEntry(1, cur.text) ?: cur.text
+                val entry = SessionRegistry.getHistoryEntry(1, cur.text)
                 _currentInput.value = TextFieldValue(entry, TextRange(entry.length))
             }
             "←" -> {
@@ -676,13 +483,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                     withContext(Dispatchers.IO) {
                         ProotDebianBackend.configureRootfsEnvironment(appContext, summary.rootDir)
                     }
-                    val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
-                    backends[_activeTabId.value]?.emitSystemNotice(
+                    val diag = RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
+                    SessionRegistry.emitSystemNoticeToActive(
                         "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks.\n\u001B[2m$diag\u001B[0m"
                     )
                 }
-                autoLaunchProotIfReady()
-                _statusMessage.value = "${resolved.versionLabel} verified and ready"
+                SessionRegistry.autoLaunchProotIfReady()
+                SessionRegistry.updateStatusMessage("${resolved.versionLabel} verified and ready")
             }.onFailure { err ->
                 val message = err.message ?: "Download failed"
                 _downloadProgress.value = ImageDownloadProgress(
@@ -731,13 +538,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                     withContext(Dispatchers.IO) {
                         ProotDebianBackend.configureRootfsEnvironment(appContext, summary.rootDir)
                     }
-                    val diag = com.example.backend.RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
-                    backends[_activeTabId.value]?.emitSystemNotice(
+                    val diag = RootfsExtractor.buildRootfsDiagnostics(summary.rootDir)
+                    SessionRegistry.emitSystemNoticeToActive(
                         "\u001B[32m[rootfs]\u001B[0m Extracted ${summary.filesExtracted} files, ${summary.symlinksCreated} symlinks, ${summary.hardlinksCreated} hardlinks.\n\u001B[2m$diag\u001B[0m"
                     )
                 }
-                autoLaunchProotIfReady()
-                _statusMessage.value = "Imported ${resolved.file.name}"
+                SessionRegistry.autoLaunchProotIfReady()
+                SessionRegistry.updateStatusMessage("Imported ${resolved.file.name}")
             }.onFailure { err ->
                 _downloadProgress.value = ImageDownloadProgress(
                     stage = ImageStage.ERROR,
@@ -758,11 +565,13 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             repository.saveImageMetadata(updatedMeta)
             _prootStatus.value = ProotDebianBackend.inspectRuntime(appContext, resolvedPath)
             val hasRootfs = _prootStatus.value.isFullRootfsPresent
-            _statusMessage.value = when {
-                hasRootfs -> "Selected Debian rootfs folder"
-                resolvedPath.startsWith("content://") -> "Saved SAF folder reference (import .tar.xz for direct PRoot path)"
-                else -> "Folder saved (no bin/sh or usr/bin/env detected)"
-            }
+            SessionRegistry.updateStatusMessage(
+                when {
+                    hasRootfs -> "Selected Debian rootfs folder"
+                    resolvedPath.startsWith("content://") -> "Saved SAF folder reference (import .tar.xz for direct PRoot path)"
+                    else -> "Folder saved (no bin/sh or usr/bin/env detected)"
+                }
+            )
         }
     }
 
@@ -806,7 +615,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
                 markSetupComplete = false
             )
             refreshStorageStats()
-            _statusMessage.value = "Debian 13 rootfs cleared"
+            SessionRegistry.updateStatusMessage("Debian 13 rootfs cleared")
         }
     }
 
@@ -825,7 +634,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch { repository.saveBridgedFolders(updated) }
         refreshSafCounts(updated)
-        _statusMessage.value = "$folderName mounted to ~/android/$folderName"
+        SessionRegistry.updateStatusMessage("$folderName mounted to ~/android/$folderName")
     }
 
     fun toggleFolderEnabled(folderName: String, enabled: Boolean) {
@@ -848,7 +657,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch { repository.saveBridgedFolders(updated) }
         _folderItemCounts.update { it - folderName }
-        _statusMessage.value = "Unlinked $folderName"
+        SessionRegistry.updateStatusMessage("Unlinked $folderName")
     }
 
     // --- Real Background & Startup ---
@@ -857,7 +666,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             repository.setStartupScript(script)
             withContext(Dispatchers.IO) { workspace.syncStartupScript(script) }
-            _statusMessage.value = "Saved ~/.startup.sh"
+            SessionRegistry.updateStatusMessage("Saved ~/.startup.sh")
         }
     }
 
@@ -875,7 +684,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             DebianBackgroundService.updateMeta(
                 appContext,
                 preferences.value.backgroundMode,
-                _sessions.value.size.coerceAtLeast(1),
+                SessionRegistry.sessionCount(),
                 preferences.value.batteryStopThreshold,
                 enabled
             )
@@ -890,10 +699,12 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
             DebianBackgroundService.updateMeta(
                 appContext,
                 mode,
-                _sessions.value.size.coerceAtLeast(1),
+                SessionRegistry.sessionCount(),
                 preferences.value.batteryStopThreshold,
                 preferences.value.wakeLockEnabled
             )
+        } else if (mode != BackgroundMode.OFF) {
+            startBackgroundServer()
         }
     }
 
@@ -903,7 +714,7 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         DebianBackgroundService.updateMeta(
             appContext,
             preferences.value.backgroundMode,
-            _sessions.value.size.coerceAtLeast(1),
+            SessionRegistry.sessionCount(),
             clamped,
             preferences.value.wakeLockEnabled
         )
@@ -918,11 +729,28 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
         DebianBackgroundService.start(
             appContext,
             mode,
-            _sessions.value.size.coerceAtLeast(1),
+            SessionRegistry.sessionCount(),
             prefs.batteryStopThreshold,
             prefs.wakeLockEnabled,
             prefs.runStartupOnLaunch
         )
+    }
+
+    fun restartBackgroundService() {
+        val prefs = preferences.value
+        val mode = if (prefs.backgroundMode == BackgroundMode.OFF) BackgroundMode.KEEP_ALIVE else prefs.backgroundMode
+        DebianBackgroundService.restart(
+            appContext,
+            mode,
+            prefs.batteryStopThreshold,
+            prefs.wakeLockEnabled
+        )
+        SessionRegistry.updateStatusMessage("DebianBackgroundService restarted")
+    }
+
+    fun sendTestNotification() {
+        DebianBackgroundService.sendTestNotification(appContext)
+        SessionRegistry.updateStatusMessage("Test notification posted")
     }
 
     fun stopBackgroundServer() {
@@ -934,13 +762,9 @@ class DebTermViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
-        backends.values.forEach { backend ->
-            viewModelScope.launch { backend.close() }
-        }
+        // Intentionally do NOT close SessionRegistry backends here so Debian keeps
+        // running 24/7 in DebianBackgroundService when the UI or task is removed.
+        SessionRegistry.setUiAttached(false)
         super.onCleared()
-    }
-
-    companion object {
-        private const val MAX_BUFFER_CHARS = 32_000
     }
 }

@@ -1,13 +1,22 @@
 package com.example
 
+import android.Manifest
 import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -105,9 +114,27 @@ import com.example.ui.theme.TerminalColorTheme
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.data.BackgroundMode
+import com.example.service.DebianBackgroundService
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+
+    private var boundService: DebianBackgroundService? = null
+    private var isServiceBound = false
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            boundService = (service as? DebianBackgroundService.LocalBinder)?.getService()
+            isServiceBound = boundService != null
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            boundService = null
+            isServiceBound = false
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -117,6 +144,23 @@ class MainActivity : ComponentActivity() {
         setContent {
             DebTermApp()
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val intent = Intent(this, DebianBackgroundService::class.java)
+        runCatching {
+            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        }
+    }
+
+    override fun onStop() {
+        if (isServiceBound) {
+            runCatching { unbindService(serviceConnection) }
+            isServiceBound = false
+            boundService = null
+        }
+        super.onStop()
     }
 }
 
@@ -151,6 +195,25 @@ fun DebTermApp(
 
     var showQuickSettingsSheet by remember { mutableStateOf(false) }
     var showOnboardingSheet by remember { mutableStateOf(false) }
+    var requestedNotifOnLaunch by remember { mutableStateOf(false) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted && prefs.backgroundMode != BackgroundMode.OFF) {
+            viewModel.startBackgroundServer()
+        }
+    }
+
+    // Request POST_NOTIFICATIONS once on launch (Android 13+) when background mode is active
+    LaunchedEffect(isPrefsLoaded, prefs.backgroundMode) {
+        if (isPrefsLoaded && !requestedNotifOnLaunch && prefs.backgroundMode != BackgroundMode.OFF) {
+            requestedNotifOnLaunch = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission(context)) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     // Detach terminal UI rendering cleanly when the app goes into the background
     DisposableEffect(lifecycleOwner) {
@@ -306,6 +369,8 @@ fun DebTermApp(
                                 onSaveStartupScript = viewModel::setStartupScript,
                                 onStartServer = viewModel::startBackgroundServer,
                                 onStopServer = viewModel::stopBackgroundServer,
+                                onRestartService = viewModel::restartBackgroundService,
+                                onTestNotification = viewModel::sendTestNotification,
                                 onRunStartupInTerminal = {
                                     viewModel.navigateTo(AppDestination.TERMINAL)
                                     viewModel.executeCommand("./.startup.sh")

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
@@ -116,12 +117,29 @@ fun BackgroundStartupScreen(
     onSaveStartupScript: (String) -> Unit,
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
+    onRestartService: () -> Unit = {},
+    onTestNotification: () -> Unit = {},
     onRunStartupInTerminal: () -> Unit,
     onBackClick: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val accent = LocalTerminalTheme.current.accent
     var scriptDraft by remember(startupScript) { mutableStateOf(startupScript) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var liveNotifGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
+    var liveBatteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                liveNotifGranted = hasNotificationPermission(context)
+                liveBatteryIgnored = isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(serviceStatus.isRunning) {
         while (serviceStatus.isRunning) {
@@ -224,6 +242,37 @@ fun BackgroundStartupScreen(
                         )
                     }
 
+                    HairlineDivider()
+
+                    // Live Persistence Checks
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        LiveCheckRow(
+                            label = "Foreground service running",
+                            ok = serviceStatus.isRunning,
+                            statusText = if (serviceStatus.isRunning) "RUNNING" else "STOPPED"
+                        )
+                        LiveCheckRow(
+                            label = "Notification permission",
+                            ok = liveNotifGranted,
+                            statusText = if (liveNotifGranted) "GRANTED" else "MISSING"
+                        )
+                        LiveCheckRow(
+                            label = "Battery optimization ignored",
+                            ok = liveBatteryIgnored,
+                            statusText = if (liveBatteryIgnored) "IGNORED" else "RESTRICTED"
+                        )
+                        LiveCheckRow(
+                            label = "CPU WakeLock held",
+                            ok = serviceStatus.isWakeLockHeld,
+                            statusText = if (serviceStatus.isWakeLockHeld) "HELD" else "OFF"
+                        )
+                        LiveCheckRow(
+                            label = "Wi-Fi low-latency lock",
+                            ok = serviceStatus.isWifiLockHeld,
+                            statusText = if (serviceStatus.isWifiLockHeld) "HELD" else "OFF"
+                        )
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -245,6 +294,23 @@ fun BackgroundStartupScreen(
                                 testTag = "start_server_button"
                             )
                         }
+                        CompactActionButton(
+                            label = "Restart Service",
+                            icon = Icons.Outlined.Refresh,
+                            onClick = onRestartService,
+                            testTag = "restart_service_button"
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CompactActionButton(
+                            label = "Show Test Notification",
+                            icon = Icons.Outlined.Notifications,
+                            onClick = onTestNotification,
+                            testTag = "test_notification_button"
+                        )
                     }
                 }
 
@@ -745,6 +811,31 @@ private fun formatUptime(totalSec: Long): String {
     val s = totalSec % 60
     return if (h > 0) String.format(Locale.US, "%dh %02dm %02ds", h, m, s)
     else String.format(Locale.US, "%02dm %02ds", m, s)
+}
+
+@Composable
+private fun LiveCheckRow(
+    label: String,
+    ok: Boolean,
+    statusText: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+            color = TextSecondary,
+            modifier = Modifier.weight(1f)
+        )
+        StatusPill(
+            text = statusText,
+            color = if (ok) StatusSuccess else StatusWarning,
+            showDot = true
+        )
+    }
 }
 
 private fun formatBootTime(timestampMs: Long): String {
