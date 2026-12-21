@@ -514,7 +514,7 @@ fun DebTermApp(
                 },
                 text = {
                     Text(
-                        text = "Close the terminal session and exit the app?",
+                        text = "Stop all running Debian sessions, clear the notification, and exit DebTerm?",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -523,6 +523,7 @@ fun DebTermApp(
                     TextButton(
                         onClick = {
                             viewModel.dismissExitDialog()
+                            DebianBackgroundService.stop(context)
                             (context as? Activity)?.finish()
                         },
                         modifier = Modifier.testTag("confirm_exit_button")

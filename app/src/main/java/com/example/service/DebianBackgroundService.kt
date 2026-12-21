@@ -69,11 +69,13 @@ class DebianBackgroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var hasRunStartupScript = false
+    private var isManuallyStopping = false
 
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onCreate() {
         super.onCreate()
+        isManuallyStopping = false
         createNotificationChannel()
         if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
         activeSessions = SessionRegistry.sessionCount()
@@ -89,12 +91,19 @@ class DebianBackgroundService : Service() {
                 stopServiceAndSessions("Stopped by user")
                 return START_NOT_STICKY
             }
+            ACTION_REPOST_NOTIFICATION -> {
+                if (isManuallyStopping) return START_NOT_STICKY
+                startForegroundCompat(buildNotification())
+                notifyUpdate()
+                return START_STICKY
+            }
             ACTION_TEST_NOTIFICATION -> {
                 postTestNotification()
                 notifyUpdate()
                 return START_STICKY
             }
             ACTION_RESTART -> {
+                isManuallyStopping = false
                 if (startedAtMs == 0L) startedAtMs = System.currentTimeMillis()
                 SessionRegistry.ensureInitialized(applicationContext)
                 activeSessions = SessionRegistry.sessionCount()
@@ -148,6 +157,7 @@ class DebianBackgroundService : Service() {
                 return START_STICKY
             }
             else -> {
+                isManuallyStopping = false
                 SessionRegistry.ensureInitialized(applicationContext)
                 activeSessions = intent.getIntExtra(EXTRA_SESSION_COUNT, SessionRegistry.sessionCount())
                 batteryThresholdPercent = intent.getIntExtra(EXTRA_BATTERY_THRESHOLD, 15)
@@ -170,6 +180,12 @@ class DebianBackgroundService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Intentionally do NOT stop the service or PRoot sessions when swiped away from Recents.
         // android:stopWithTask="false" + START_STICKY keeps Debian running 24/7.
+        if (!isManuallyStopping) {
+            runCatching {
+                startForegroundCompat(buildNotification())
+                notifyUpdate()
+            }
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -316,9 +332,22 @@ class DebianBackgroundService : Service() {
                 activeSessions = SessionRegistry.sessionCount()
                 val ecoPaused = isEcoPaused()
                 syncLocks(pausedForEco = ecoPaused)
+                ensurePersistentNotificationVisible()
                 updateRuntimeState(isRunning = true, pausedForEco = ecoPaused)
                 val intervalMs = if (activeMode == BackgroundMode.ECO) 30_000L else 5_000L
                 delay(intervalMs)
+            }
+        }
+    }
+
+    private fun ensurePersistentNotificationVisible() {
+        if (isManuallyStopping) return
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val visible = nm.activeNotifications.any { it.id == NOTIFICATION_ID }
+            if (!visible) {
+                startForegroundCompat(buildNotification())
+                nm.notify(NOTIFICATION_ID, buildNotification())
             }
         }
     }
@@ -377,6 +406,7 @@ class DebianBackgroundService : Service() {
     }
 
     private fun stopServiceAndSessions(reason: String) {
+        isManuallyStopping = true
         monitorJob?.cancel()
         releaseWakeLock()
         releaseWifiLock()
@@ -387,6 +417,10 @@ class DebianBackgroundService : Service() {
             runCatching { SessionRegistry.shutdownAllSessions() }
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIFICATION_ID)
+        }
         stopSelf()
     }
 
@@ -409,6 +443,7 @@ class DebianBackgroundService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = getString(R.string.notification_channel_desc)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 setShowBadge(false)
                 enableLights(false)
                 enableVibration(false)
@@ -430,13 +465,14 @@ class DebianBackgroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val stopIntent = Intent(this, DebianBackgroundService::class.java).apply {
-            action = ACTION_STOP
+        // Immediately re-post if Android 14+ or an OEM shade allows swiping or clearing the notification
+        val repostIntent = Intent(this, DebianBackgroundService::class.java).apply {
+            action = ACTION_REPOST_NOTIFICATION
         }
-        val stopPending = PendingIntent.getService(
+        val repostPending = PendingIntent.getService(
             this,
-            1,
-            stopIntent,
+            2,
+            repostIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -449,19 +485,27 @@ class DebianBackgroundService : Service() {
             if (wifiLock?.isHeld == true) append("+WiFi")
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_terminal)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(subtitle)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true)
+            .setAutoCancel(false)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(openPending)
+            .setDeleteIntent(repostPending)
             .addAction(0, getString(R.string.notification_action_open), openPending)
-            .addAction(0, getString(R.string.notification_action_stop), stopPending)
             .build()
+
+        notification.flags = notification.flags or
+            Notification.FLAG_NO_CLEAR or
+            Notification.FLAG_ONGOING_EVENT
+        return notification
     }
 
     companion object {
@@ -473,6 +517,7 @@ class DebianBackgroundService : Service() {
         const val ACTION_START = "com.example.action.START_DEBIAN"
         const val ACTION_STOP = "com.example.action.STOP_DEBIAN"
         const val ACTION_RESTART = "com.example.action.RESTART_DEBIAN"
+        const val ACTION_REPOST_NOTIFICATION = "com.example.action.REPOST_NOTIFICATION"
         const val ACTION_UPDATE_META = "com.example.action.UPDATE_DEBIAN_META"
         const val ACTION_TEST_NOTIFICATION = "com.example.action.TEST_NOTIFICATION"
         const val EXTRA_SESSION_COUNT = "extra_session_count"

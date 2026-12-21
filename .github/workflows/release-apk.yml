@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: ""
+      release_title:
+        description: "Release title (e.g. 'feat: persistent PRoot service, nano PTY'). Leave blank to auto-generate from commits."
+        required: false
+        type: string
+        default: ""
       release_notes:
         description: "Optional extra notes to include in the GitHub Release"
         required: false
@@ -125,8 +130,14 @@ jobs:
           echo "Android versionName: $VERSION_NAME"
           echo "Android versionCode: $VERSION_CODE"
 
+          PREV_TAG=""
+          if [[ -n "$LATEST_SEMVER" ]]; then
+            PREV_TAG="v${LATEST_SEMVER}"
+          fi
+
           {
             echo "tag=$TAG"
+            echo "previous_tag=$PREV_TAG"
             echo "version_name=$VERSION_NAME"
             echo "version_code=$VERSION_CODE"
           } >> "$GITHUB_OUTPUT"
@@ -265,10 +276,12 @@ jobs:
       - name: Create unique tag and GitHub Release
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
           APK_NAME: ${{ steps.build.outputs.apk_name }}
           APK_SHA256: ${{ steps.build.outputs.sha256 }}
+          USER_TITLE: ${{ inputs.release_title }}
           USER_NOTES: ${{ inputs.release_notes }}
           PRERELEASE: ${{ inputs.prerelease }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
@@ -278,48 +291,113 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git tag -a "$TAG" -m "Release $TAG (versionCode $VERSION_CODE)"
+          # Resolve a clean conventional-commit headline title (e.g. "feat: item one, item two")
+          RELEASE_TITLE="$(printf '%s' "$USER_TITLE" | tr '\r\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
+
+          if [[ -z "$RELEASE_TITLE" ]]; then
+            if [[ -n "$PREVIOUS_TAG" ]] && git rev-parse -q --verify "refs/tags/$PREVIOUS_TAG" >/dev/null; then
+              LOG_RANGE="${PREVIOUS_TAG}..HEAD"
+              COMMIT_SUBJECTS="$(git log "$LOG_RANGE" --no-merges --pretty=format:%s -n 15)"
+            else
+              COMMIT_SUBJECTS="$(git log --no-merges --pretty=format:%s -n 5)"
+            fi
+
+            PREFIX=""
+            HIGHLIGHTS=()
+            RE_SKIP='^(chore\(release\)|Release v[0-9]|Bump version)'
+            RE_CONV='^(feat|fix|perf|refactor)(\([^)]+\))?: (.+)$'
+            while IFS= read -r subj; do
+              [[ -z "$subj" ]] && continue
+              # Skip automated release/bump noise
+              if [[ "$subj" =~ $RE_SKIP ]]; then
+                continue
+              fi
+              if [[ "$subj" =~ $RE_CONV ]]; then
+                TYPE="${BASH_REMATCH[1]}"
+                DESC="${BASH_REMATCH[3]}"
+                [[ -z "$PREFIX" ]] && PREFIX="$TYPE"
+              else
+                DESC="$subj"
+              fi
+              DESC="$(printf '%s' "$DESC" | sed -E 's/^[[:space:]]+//; s/[[:space:].]+$//')"
+              [[ -z "$DESC" ]] && continue
+              HIGHLIGHTS+=("$DESC")
+              [[ ${#HIGHLIGHTS[@]} -ge 3 ]] && break
+            done <<< "$COMMIT_SUBJECTS"
+
+            if [[ ${#HIGHLIGHTS[@]} -gt 0 ]]; then
+              [[ -z "$PREFIX" ]] && PREFIX="feat"
+              JOINED="$(printf '%s, ' "${HIGHLIGHTS[@]}")"
+              JOINED="${JOINED%, }"
+              RELEASE_TITLE="${PREFIX}: ${JOINED}"
+            else
+              RELEASE_TITLE="feat: DebTerm ${TAG} — Debian 13 (trixie) arm64 release"
+            fi
+          fi
+
+          # Keep the Releases sidebar headline crisp and scannable
+          if [[ ${#RELEASE_TITLE} -gt 96 ]]; then
+            RELEASE_TITLE="${RELEASE_TITLE:0:93}..."
+          fi
+
+          echo "Release title: $RELEASE_TITLE"
+
+          git tag -a "$TAG" -m "$RELEASE_TITLE ($TAG)"
           git push origin "$TAG"
 
           NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
           {
-            echo "## DebTerm $TAG"
+            echo "## $RELEASE_TITLE"
             echo ""
-            echo "- **Version:** \`$VERSION_NAME\` (code \`$VERSION_CODE\`)"
-            echo "- **APK:** \`$APK_NAME\`"
-            echo "- **SHA-256:** \`$APK_SHA256\`"
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Tag** | \`$TAG\` (\`$VERSION_NAME\`, code \`$VERSION_CODE\`) |"
+            echo "| **Target OS** | Debian 13 (\`trixie\`, \`arm64-v8a\`) via PRoot |"
+            echo "| **APK** | \`$APK_NAME\` |"
+            echo "| **SHA-256** | \`$APK_SHA256\` |"
+            echo ""
+            echo "### Verify Download"
+            echo '```bash'
+            echo "sha256sum -c ${APK_NAME}.sha256"
+            echo '```'
             if [[ "$SIGNING_MODE" == "temporary" ]]; then
               echo ""
-              echo "> **Signing note:** Built with a temporary CI keystore. Configure \`ANDROID_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` (key alias \`upload\`) in repository Secrets so future releases can update in place without reinstalling."
+              echo "> **Signing note:** Built with a temporary CI keystore. Configure \`ANDROID_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` (key alias \`upload\`) in repository Secrets so future releases update in place without reinstalling."
             fi
             if [[ -n "$USER_NOTES" ]]; then
               echo ""
-              echo "### Notes"
+              echo "### Highlights"
               echo "$USER_NOTES"
             fi
+            echo ""
+            echo "---"
           } > "$NOTES_FILE"
 
           GH_ARGS=(
             "$TAG"
             "dist/$APK_NAME"
             "dist/${APK_NAME}.sha256"
-            --title "DebTerm $TAG"
+            --title "$RELEASE_TITLE"
             --notes-file "$NOTES_FILE"
             --generate-notes
           )
           if [[ "$PRERELEASE" == "true" ]]; then
             GH_ARGS+=(--prerelease)
+          else
+            GH_ARGS+=(--latest)
           fi
 
           gh release create "${GH_ARGS[@]}"
 
           {
             echo "### Release Published: \`$TAG\`"
+            echo "- **Title:** $RELEASE_TITLE"
             echo "- **versionName:** \`$VERSION_NAME\`"
             echo "- **versionCode:** \`$VERSION_CODE\`"
             echo "- **APK:** \`$APK_NAME\`"
             echo "- **SHA-256:** \`$APK_SHA256\`"
             echo "- **Signing:** \`$SIGNING_MODE\`"
+            echo "- **Latest:** \`$([[ "$PRERELEASE" == "true" ]] && echo "false (prerelease)" || echo "true")\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clean up temporary keystore
