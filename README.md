@@ -1,4 +1,4 @@
-&lt;div align=&quot;center&quot;&gt;
+<div align="center">
 
 # DevTerm
 
@@ -6,16 +6,16 @@
 
 No root. No bloated VM image. No mock shell. Just native Jetpack Compose speed over real `libproot.so` with persistent background sessions, full PTY support, and an Android file bridge.
 
-
-
-
-
-
-
+![Platform](https://img.shields.io/badge/Android-7.0%2B%20(API%2024)-3DDC84?style=flat-square&logo=android&logoColor=white)
+![Debian](https://img.shields.io/badge/Debian-13%20Trixie%20(arm64)-A81D33?style=flat-square&logo=debian&logoColor=white)
+![Runtime](https://img.shields.io/badge/Runtime-PRoot%20(Rootless)-111827?style=flat-square)
+![UI](https://img.shields.io/badge/UI-Jetpack%20Compose%20%C2%B7%20M3-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?style=flat-square&logo=kotlin&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-0EA5E9?style=flat-square)
 
 [Screenshots](#-screenshots) · [Features](#-features) · [Architecture](#-architecture) · [Getting Started](#-getting-started) · [24/7 Background](#-247-background-persistence) · [Building](#-building-from-source) · [Releases](#-automated-releases) · [License](#-license)
 
-&lt;/div&gt;
+</div>
 
 ---
 
@@ -29,7 +29,7 @@ No root. No bloated VM image. No mock shell. Just native Jetpack Compose speed o
 
 | `fastfetch` on Debian 13 (`trixie`, `arm64`) | `openclaw onboard` interactive session |
 | :---: | :---: |
-| &lt;img src=&quot;docs/screenshots/fastfetch.jpg&quot; alt=&quot;fastfetch on Debian 13 Trixie arm64&quot; width=&quot;280&quot; /&gt; | &lt;img src=&quot;docs/screenshots/openclaw.jpg&quot; alt=&quot;openclaw onboard running inside DevTerm&quot; width=&quot;280&quot; /&gt; |
+| *Add screenshot here*<!-- Replace with: ![fastfetch](docs/screenshots/fastfetch.png) --> | *Add screenshot here*<!-- Replace with: ![openclaw onboard](docs/screenshots/openclaw-onboard.png) --> |
 
 ---
 
@@ -220,7 +220,7 @@ Add these repository secrets for seamless in-place APK upgrades across releases 
 
 ## 📄 License
 
-MIT License - see [LICENSE](https://www.google.com/search?q=LICENSE) for details.
+MIT License - see [LICENSE](LICENSE) for details.
 
 ### Third-Party Native Binaries
 
@@ -228,14 +228,14 @@ The MIT License applies to DevTerm's (`DebTerm`) original Kotlin/Compose source 
 
 | Binary | Project | License |
 | :--- | :--- | :--- |
-| `libproot.so`, `libproot-loader.so` | [proot](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2Ftermux%2Fproot) | **GPL-2.0** |
+| `libproot.so`, `libproot-loader.so` | [`proot`](https://github.com/termux/proot) | **GPL-2.0** |
 | `libtalloc.so.2` | `talloc` | **GPL-3.0** |
 | `libandroid-shmem.so` | `libandroid-shmem` | **BSD-style / upstream license** |
 
 ---
 
-&lt;div align=&quot;center&quot;&gt;
+<div align="center">
 
 Built with ❤️ for developers who code 24/7
 
-&lt;/div&gt;
+</div>
